@@ -238,6 +238,38 @@ async def test_without_endpoint_or_token_it_isnt_ready(services, peer):
     assert client.ready() and TOKEN not in repr(client)
 
 
+async def test_check_connection_reverifies_without_sending_a_task(client, peer):
+    await client.research("Latest Python?", None, timeout=10)  # identity now cached
+    before = len(peer.requests)
+    seconds = await client.check()
+    assert seconds >= 0 and peer.rpcs and len(peer.rpcs) == 1  # no new task
+    assert [r.url.path for r in peer.requests[before:]] == ["/.well-known/agent-card.json",
+                                                           "/health"]
+
+
+async def test_check_connection_reports_what_is_missing_or_wrong(services):
+    client = A2AResearchClient(services.settings, TOKEN,
+                               transport=FakePeer(token="other").transport())
+    with pytest.raises(ResearchError, match="no endpoint"):
+        await client.check()
+    configure(services)
+    with pytest.raises(ResearchError) as error:
+        await client.check()
+    assert error.value.reason == "unauthorized"
+    with pytest.raises(ResearchError, match="isn't set"):
+        await A2AResearchClient(services.settings, "").check()
+
+
+async def test_a_refused_connection_says_why(services):
+    async def refuse(request):
+        raise httpx.ConnectError("[Errno 111] Connection refused")
+    configure(services)
+    client = A2AResearchClient(services.settings, TOKEN, transport=httpx.MockTransport(refuse))
+    with pytest.raises(ResearchError) as error:
+        await client.check()
+    assert error.value.detail.endswith("ConnectError: [Errno 111] Connection refused")
+
+
 def test_the_research_section_of_config_json_is_seeded(tmp_path):
     path = tmp_path / "config.json"
     path.write_text(json.dumps({"research": {"mode": "auto", "endpoint": ENDPOINT,

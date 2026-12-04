@@ -1,0 +1,6 @@
+{% if result.ok %}
+  <p class="ok-text"><strong>✓</strong> {{ result.text }}</p>
+{% else %}
+  <p class="error-text"><strong>✗</strong> {{ result.text }}</p>
+  {% if result.hint %}<p class="small">{{ result.hint }}</p>{% endif %}
+{% endif %}

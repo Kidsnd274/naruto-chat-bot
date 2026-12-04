@@ -175,8 +175,29 @@ class A2AResearchClient:
     def name(self) -> str:
         return self._settings["research.expected_name"] or "the researcher"
 
+    @property
+    def has_token(self) -> bool:
+        return bool(self._token)
+
     def ready(self) -> bool:
         return bool(self._token and self.endpoint.startswith(("http://", "https://")))
+
+    async def check(self) -> float:
+        """Check the endpoint now (Settings → Research → Check connection),
+        without the cached result: reachable, certificate trusted, token
+        accepted, and the expected agent and profile at the root. Returns
+        the seconds it took; raises ResearchError. Sends no task."""
+        if not self.endpoint.startswith(("http://", "https://")):
+            raise ResearchError("unavailable", "no endpoint is set")
+        if not self._token:
+            raise ResearchError("unauthorized", f"{TOKEN_ENV} isn't set in the bot's environment")
+        start = time.monotonic()
+        self._verified = None
+        async with httpx.AsyncClient(transport=self._transport, verify=self._trust(),
+                                     timeout=httpx.Timeout(CHECK_TIMEOUT_SECONDS + 5, connect=5),
+                                     follow_redirects=False) as http:
+            await self._verify(http, self.endpoint)
+        return time.monotonic() - start
 
     async def research(self, question: str, url: str | None, *,
                        timeout: float) -> ResearchResult:
@@ -363,7 +384,8 @@ def _failure(exc: Exception) -> str:
         return (f"the server's certificate wasn't accepted ({why or 'verify failed'}); check "
                 "Settings → Research → CA certificate and that the endpoint address matches "
                 "the certificate")
-    return type(exc).__name__
+    detail = " ".join(message.split())
+    return f"{type(exc).__name__}: {_short(detail)}" if detail else type(exc).__name__
 
 
 def from_environment(settings, env: Mapping[str, str] | None = None) -> A2AResearchClient:

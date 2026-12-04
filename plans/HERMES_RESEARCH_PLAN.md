@@ -14,6 +14,7 @@ Naruto's side was implemented on 2026-12-04 on branch `hermes_research`. It was 
 | Settings `research.mode` (per chat), `research.endpoint`, `research.expected_profile`, `research.expected_name`, `research.timeout_seconds`; `research` section of `config.json` seeded on first start | [registry](../naruto/settings/registry.py), [seed](../naruto/settings/seed.py) |
 | Acknowledgement, 5-second timer and wording, edit throttling, cleanup; a lookup that finds nothing turns the placeholder into the answer | [progress](../naruto/tg/progress.py), [responder](../naruto/tg/responder.py) |
 | Prompt lab: a scenario's `research` replies stand in for Raphael | [sandbox](../naruto/lab/sandbox.py), [docs/LAB.md](../docs/LAB.md) |
+| Settings → Research status (mode, endpoint, token, CA) and a Check connection button that runs the identity check without sending a task | [research_status](../naruto/web/research_status.py) |
 | Tests: transport against a fake peer, tool rules, two groups, fake-clock timer cases | [tests/test_research.py](../tests/test_research.py) |
 
 Choices made during implementation:

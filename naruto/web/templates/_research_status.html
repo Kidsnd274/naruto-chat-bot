@@ -1,0 +1,19 @@
+<article class="card research-status" id="research-status">
+  <h3>Status</h3>
+  <p class="{{ 'ok-text' if research.ready else '' }}">{{ research.summary }}</p>
+  <dl class="facts">
+    {% for line in research.lines %}
+      <dt>{{ line.label }}</dt>
+      <dd class="{{ 'ok-text' if line.ok is sameas true else ('error-text' if line.ok is sameas false else '') }}">{{ line.value }}</dd>
+    {% endfor %}
+  </dl>
+  {% if research.can_check %}
+  <form method="post" action="/research/check" hx-post="/research/check" hx-target="#research-check-result" hx-swap="innerHTML" hx-indicator="#research-check-busy">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button type="submit" class="small primary">Check connection</button>
+    <span id="research-check-busy" class="muted small htmx-indicator">Checking…</span>
+  </form>
+  {% endif %}
+  <div id="research-check-result" aria-live="polite"></div>
+  <p class="muted small">The check connects to the endpoint, verifies its certificate, sends the token and confirms the agent and profile, like the first step of a lookup. It doesn't send the researcher a task. The token is read when the bot starts.</p>
+</article>

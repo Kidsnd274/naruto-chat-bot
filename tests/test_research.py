@@ -24,7 +24,7 @@ from naruto.settings.seed import collect_seed
 from naruto.tg.progress import LOOKUP_TEXT, lookup_text
 from naruto.tg.recorder import Recorder
 from naruto.tg.responder import Responder
-from naruto.tg.sending import first_url, link_preview
+from naruto.tg.sending import first_url, link_preview, source_links
 from naruto.tls import to_pem
 
 ENDPOINT = "http://raphael-a2a:9900"
@@ -884,3 +884,48 @@ async def test_a_failed_lookup_shown_in_the_placeholder_keeps_the_preview_settin
     services.llm = ScriptedLLM([ASK], "Couldn't check; try https://www.python.org/downloads/")
     await (await mention(wired, bot, services))
     assert bot.edits[-1]["link_preview_options"].prefer_small_media
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("Python 3.15.2 is out: https://www.python.org/downloads/.",
+     "Python 3.15.2 is out: [Source](https://www.python.org/downloads/)."),
+    ("Sources:\nhttps://a.example/x\nhttps://b.example/y\nhttps://a.example/x",
+     "Sources:\n[Source 1](https://a.example/x)\n[Source 2](https://b.example/y)\n"
+     "[Source 1](https://a.example/x)"),
+    ("Already [python.org](https://www.python.org/) and https://b.example/",
+     "Already [python.org](https://www.python.org/) and [Source](https://b.example/)"),
+    ("Apples (https://en.wikipedia.org/wiki/Apple_(fruit)) taste good",
+     "Apples ([Source](https://en.wikipedia.org/wiki/Apple_%28fruit%29)) taste good"),
+    ("no links", "no links"),
+])
+def test_written_out_links_become_source_links(text, expected):
+    assert source_links(text) == expected
+
+
+async def test_source_links_replace_previews_and_survive_a_markdown_failure(
+        services, wired, bot, clock):
+    configure(services)
+    services.settings.set("behaviour.link_preview", "source_links", actor="test")
+    services.research = ScriptedResearch()
+    services.llm = ScriptedLLM([ASK], "Python 3.15.2: https://www.python.org/downloads/")
+    await (await mention(wired, bot, services))
+    assert bot.sent[-1]["text"] == "Python 3.15.2: [Source](https://www.python.org/downloads/)"
+    assert bot.sent[-1]["parse_mode"] == "Markdown"
+    assert bot.sent[-1]["link_preview_options"].is_disabled
+
+    bot.fail_markdown = True  # the plain-text fallback keeps the link written out
+    services.llm = ScriptedLLM([ASK], "Again: https://www.python.org/downloads/")
+    await (await mention(wired, bot, services, message_id=7))
+    assert bot.sent[-1]["text"] == "Again: https://www.python.org/downloads/"
+    assert bot.sent[-1]["parse_mode"] is None
+    assert bot.sent[-1]["link_preview_options"].is_disabled
+
+
+async def test_source_links_in_an_answer_shown_in_the_placeholder(services, wired, bot, clock):
+    configure(services)
+    services.settings.set("behaviour.link_preview", "source_links", actor="test")
+    services.research = ScriptedResearch(ResearchError("failed", "no answer"))
+    services.llm = ScriptedLLM([ASK], "Couldn't check; try https://www.python.org/downloads/")
+    await (await mention(wired, bot, services))
+    assert bot.edits[-1]["text"] == "Couldn't check; try [Source](https://www.python.org/downloads/)"
+    assert bot.edits[-1]["link_preview_options"].is_disabled

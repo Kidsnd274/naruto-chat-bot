@@ -73,6 +73,9 @@ SIMULATED_METHODS = ("send_message", "send_poll", "pin_chat_message", "unpin_cha
                      "sendRichMessage", "editMessageText", "edit_message_text", "get_file",
                      "delete_message")
 SIMULATED_FAILURES = ("error", "rights_error", "forbidden", "network", "timeout")
+# How a scripted research_web lookup can fail (naruto.research.ResearchError reasons).
+RESEARCH_FAILURES = ("unavailable", "unauthorized", "rejected", "busy", "misidentified",
+                     "timeout", "failed")
 EXPECT_KEYS = {
     # what the answer says
     "contains_any", "contains_all", "not_contains", "regex", "min_chars", "max_chars",
@@ -90,7 +93,7 @@ TURN_KEYS = {"id", "from", "from_id", "username", "text", "date", "after", "repl
 SCENARIO_KEYS = {"id", "origin", "generated_by", "category", "description", "time", "timezone",
                  "chat", "bot", "members", "state", "messages", "trigger", "expect", "turns",
                  "simulate", "requires", "rubric", "settings", "skill", "provenance",
-                 "continues"}
+                 "continues", "research"}
 DEFAULT_START = 1_780_000_000  # used when nothing has a date
 MINUTE = 60
 _DURATION = re.compile(r"^\s*(\d+)\s*(s|sec|secs|m|min|mins|h|hr|hrs|hours?|d|days?)\s*$",
@@ -156,6 +159,7 @@ class Scenario:
     turns: list[Turn]
     state: dict = field(default_factory=dict)
     simulate: dict = field(default_factory=dict)
+    research: list = field(default_factory=list)  # scripted research_web replies, in order
     requires: list[str] = field(default_factory=list)
     rubric: list[str] = field(default_factory=list)
     settings: dict = field(default_factory=dict)
@@ -462,6 +466,19 @@ def parse_scenario(raw: dict, base_dir: Path | None = None,
         if failure not in SIMULATED_FAILURES:
             raise ScenarioError(f"{where}: simulated failures are "
                                 f"{', '.join(SIMULATED_FAILURES)}.")
+    research = data.get("research") or []
+    if not isinstance(research, list):
+        raise ScenarioError(f"{where}: 'research' must be a list of replies.")
+    for reply in research:
+        if isinstance(reply, str) and reply.strip():
+            continue
+        if (isinstance(reply, dict) and len(set(reply) & {"text", "input_required", "error"}) == 1
+                and set(reply) <= {"text", "input_required", "error", "detail"}):
+            if "error" not in reply or reply["error"] in RESEARCH_FAILURES:
+                continue
+        raise ScenarioError(f"{where}: each 'research' reply is findings text, or an object "
+                            "with one of text, input_required (the researcher's question) or "
+                            f"error ({', '.join(RESEARCH_FAILURES)}), and maybe detail.")
     for name in ("requires", "rubric"):
         value = data.get(name) or []
         if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
@@ -478,7 +495,7 @@ def parse_scenario(raw: dict, base_dir: Path | None = None,
         origin=origin, chat_title=chat.get("title", "Test group"),
         chat_type=chat.get("type", "group"), timezone=data.get("timezone", "UTC"),
         members=list(members), messages=messages, turns=turns, state=state,
-        simulate=simulate, requires=list(data.get("requires") or []),
+        simulate=simulate, research=list(research), requires=list(data.get("requires") or []),
         rubric=list(data.get("rubric") or []), settings=settings, skill=skill,
         bot_name=bot_name, bot_username=bot_username, generated_by=data.get("generated_by"),
         provenance=dict(data.get("provenance") or {}), base_dir=base_dir,

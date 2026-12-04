@@ -124,7 +124,9 @@ def test_capabilities_describe_this_version(http, secret):
     tools = {tool["name"]: tool["sandbox"] for tool in data["tools"]}
     assert tools["create_poll"].startswith("simulated") and "image" in tools["describe_image"]
     assert data["scenario"]["example"]["turns"][1]["reply_to_answer"]
-    assert any("Web search" in item for item in data["deferred"])
+    assert any("research_web" in item and "web_search" in item for item in data["deferred"])
+    assert "scripted" in tools["research_web"]
+    assert "timeout" in data["scenario"]["research"]["failures"]
     assert data["outcomes"]["action_failed"]
     active = api(http, secret, "GET", "/config/active").json()
     assert active["settings"]["persona.prompt"].startswith("You are Naruto")

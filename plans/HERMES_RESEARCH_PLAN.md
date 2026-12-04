@@ -27,14 +27,14 @@ Choices made during implementation:
 
 Naruto runs on another machine on the LAN, so the shared container network in step 2 doesn't apply. Instead:
 
-- Raphael's A2A listener binds `0.0.0.0` inside the `hermes` container (`A2A_HOST`). The `hermes` service publishes it on the Hermes host's loopback only (`127.0.0.1:9900`).
-- A Caddy container (`raphael-proxy`) in pasta network mode serves `https://<Hermes host>:9443` with `tls internal` and forwards to that loopback port through pasta's `--map-host-loopback`. pasta keeps the caller's address, so Caddy's `remote_ip` matcher allows only Naruto's machine and answers `403` to everyone else. A proxy on the rootless bridge network sees a bridge address instead, so it can't filter by caller. The Fedora firewall is left unchanged.
+- Raphael's A2A listener binds `0.0.0.0` inside the `hermes` container (`A2A_HOST`). Port 9900 stays unpublished.
+- A Caddy container (`raphael-proxy`) on the Hermes compose network serves `https://<Hermes host>:9443` with `tls internal` and forwards to `hermes:9900`. Any LAN device can connect; authentication is the peer token alone. The owner chose this over an IP allow-list, which would have needed Caddy in pasta network mode because a proxy on the rootless bridge network sees a bridge address instead of the caller. The Fedora firewall is left unchanged. Setup and operations are in `~/docker-compose-files/hermes/README.md`.
 - Naruto trusts Caddy's root certificate (`root.crt`) through Settings → Research → CA certificate, uploaded in the web admin. That CA is trusted only for the research connection ([naruto/tls.py](../naruto/tls.py)).
 - `A2A_PEER_TOKENS=naruto:<token>` and `A2A_TRUSTED_PEERS=naruto`. The old `default` peer token was removed: Kevin reaches Raphael through Bot Mode (`hermes peer dm`, the gateway on port 8642), not A2A.
 
-Checked on 2026-12-05 from a container on the Hermes network: the Agent Card and authenticated `/health` report Raphael and profile `research`; a test lookup completed in 31 s and matched Raphael's session `20261205_012545_36a6ee25` by context ID. The Caddy setup was tried in a throwaway compose project: the certificate verified for the IP address, the loopback forward worked, and a caller not on the allow list got `403`.
+Checked on 2026-12-05 from a container on the Hermes network: the Agent Card and authenticated `/health` report Raphael and profile `research`; a test lookup completed in 31 s and matched Raphael's session `20261205_012545_36a6ee25` by context ID. Caddy's `tls internal` certificate for the IP address verified with Naruto's client in a throwaway compose project.
 
-Still to do: plan step 4 (A2A sessions limited to web tools) matters more now that the listener is reachable over the LAN. Deploy the Caddy service, upload `root.crt`, copy `HERMES_RESEARCH_TOKEN` to the Naruto machine's `.env`, and run the Telegram checks under [Verification](#verification).
+Still to do: plan step 4 matters more now that the listener is reachable over the LAN. The research profile sets no `platform_toolsets.a2a`, and the test lookup used `terminal` (on `research-runner`) for the grounded-citations skill, so a token holder gets Raphael's shell, not just web tools. Deploy the Caddy service, upload `root.crt`, copy `HERMES_RESEARCH_TOKEN` to the Naruto machine's `.env`, and run the Telegram checks under [Verification](#verification).
 
 ## Connect to the deployed profile
 

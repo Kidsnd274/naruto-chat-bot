@@ -1080,6 +1080,7 @@ async def test_a_slow_summary_posts_progress_then_the_answer_and_deletes_it(
     assert services.messages.get_live(GROUP_ID, 901) is None  # the wait isn't in the transcript
     assert services.messages.get_live(GROUP_ID, 902).text == "*BBQ*: Saturday, 6pm."
     assert services.runs.recent()[0][0].reply_message_ids == [902]
+    assert bot.reactions == [(GROUP_ID, 6, ["👀"]), (GROUP_ID, 6, ["👌"])]
 
 
 async def test_fast_answers_and_banter_get_no_progress_message(services, wired, bot, chat,
@@ -1089,6 +1090,7 @@ async def test_fast_answers_and_banter_get_no_progress_message(services, wired, 
     services.llm = SlowLLM("Heh.")
     await say(wired, bot, message(7, "@naruto_bot hi", offset=10))
     assert [s["text"] for s in bot.sent] == ["Saturday!", "Heh."]
+    assert bot.reactions[-2:] == [(GROUP_ID, 7, ["👀"]), (GROUP_ID, 7, ["👌"])]
     assert bot.edits == [] and bot.deleted == []
 
 
@@ -1100,11 +1102,36 @@ async def test_a_hand_over_to_summarize_gets_one_too(services, wired, bot, chat,
     assert bot.deleted == [(GROUP_ID, 901)]
 
 
+@pytest.mark.parametrize("refused", ["👀", "👌"])
+async def test_refused_reaction_does_not_interrupt_delivery(services, wired, bot, chat,
+                                                            monkeypatch, refused):
+    from telegram.error import BadRequest
+
+    attempts = []
+
+    async def react(chat_id, message_id, reaction):
+        assert (chat_id, message_id) == (GROUP_ID, 6)
+        attempts.append((reaction, len(bot.sent)))
+        if reaction == [refused]:
+            raise BadRequest("Reaction is unavailable")
+        return True
+
+    monkeypatch.setattr(bot, "set_message_reaction", react)
+    services.llm = ScriptedLLM("Saturday!")
+    await say(wired, bot, message(6, "@naruto_bot when?"))
+    assert [item["text"] for item in bot.sent] == ["Saturday!"]
+    expected = [(["👀"], 0), (["👌"], 1)]
+    if refused == "👌":
+        expected.append(([], 1))
+    assert attempts == expected
+
+
 async def test_a_result_without_text_just_deletes_the_progress_message(services, wired, bot,
                                                                        chat, quick_progress):
     services.llm = SlowLLM("[NO REPLY]")
     await summarize(wired, bot, services)
     assert bot.deleted == [(GROUP_ID, 901)] and len(bot.sent) == 1
+    assert bot.reactions[-1] == (GROUP_ID, 6, [])
 
     services.llm = SlowLLM([tool_call("create_poll", {"question": "BBQ day?",
                                                        "options": ["Sat", "Sun"]})], "")
@@ -1114,6 +1141,7 @@ async def test_a_result_without_text_just_deletes_the_progress_message(services,
                                   services.status.bot, skill="plan", force_reply=True)
     assert bot.sent[-1]["text"] == "🗓 Pulling the plan together…"  # no text after the poll
     assert len(bot.polls) == 1 and bot.deleted[-1] == (GROUP_ID, 902)  # the poll is 903
+    assert bot.reactions[-1] == (GROUP_ID, 7, ["👌"])
 
 
 async def test_a_failed_run_turns_the_progress_message_into_the_error(services, wired, bot,
@@ -1123,6 +1151,7 @@ async def test_a_failed_run_turns_the_progress_message_into_the_error(services, 
     assert [s["text"] for s in bot.sent] == ["📖 Reading back through the chat…"]
     assert bot.edits[-1]["message_id"] == 901 and bot.edits[-1]["text"] == FAILURE_TEXT
     assert bot.deleted == []  # the error stays
+    assert bot.reactions[-1] == (GROUP_ID, 6, [])
     assert services.messages.get_live(GROUP_ID, 901).text == FAILURE_TEXT
 
     bot.fail_edit = True  # e.g. someone deleted it meanwhile: the error comes anew
@@ -1136,6 +1165,7 @@ async def test_a_crashed_run_shows_the_error_on_the_progress_message(services, w
     with pytest.raises(RuntimeError):
         await summarize(wired, bot, services)
     assert bot.edits[-1]["text"] == FAILURE_TEXT and bot.deleted == []
+    assert bot.reactions[-1] == (GROUP_ID, 6, [])
 
 
 async def test_an_answer_that_cant_be_sent_shows_on_the_progress_message(services, wired, bot,
@@ -1147,6 +1177,7 @@ async def test_an_answer_that_cant_be_sent_shows_on_the_progress_message(service
     assert bot.edits[-1]["message_id"] == 901 and bot.edits[-1]["text"] == NOT_SENT_TEXT
     assert bot.deleted == []
     assert services.runs.recent()[0][0].error.startswith("Not sent: Forbidden")
+    assert bot.reactions[-1] == (GROUP_ID, 6, [])
 
 
 async def test_the_progress_message_goes_when_the_chat_is_disabled_mid_run(
@@ -1161,6 +1192,7 @@ async def test_the_progress_message_goes_when_the_chat_is_disabled_mid_run(
     await summarize(wired, bot, services)
     assert [s["text"] for s in bot.sent] == ["📖 Reading back through the chat…"]
     assert bot.deleted == [(GROUP_ID, 901)]
+    assert bot.reactions[-1] == (GROUP_ID, 6, [])
 
 
 async def test_a_placeholder_that_cant_be_deleted_is_left(services, wired, bot, chat,

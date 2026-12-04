@@ -69,6 +69,11 @@ async def test_mention_in_enabled_group_gets_a_reply(running):
     reply = (await fake.wait_for("sendMessage"))[0]
     assert reply["chat_id"] == CHAT and reply["text"] == "Oi! Saturday it is."
     assert reply["reply_parameters"]["message_id"] == 11
+    reactions = await fake.wait_for("setMessageReaction", count=2)
+    assert [(r["message_id"], r["reaction"]) for r in reactions] == [
+        (11, [{"type": "emoji", "emoji": "👀"}]),
+        (11, [{"type": "emoji", "emoji": "👌"}]),
+    ]
     assert services.messages.count(CHAT) == 3  # two messages and the reply
     runs, total = services.runs.recent()
     assert total == 1 and runs[0].status == "ok"

@@ -503,8 +503,8 @@ SETTINGS: tuple[Setting, ...] = (
     Setting("behaviour.progress_after_seconds", "behaviour", "Progress message after (seconds)",
             "When a summary, plan or list of open questions is still being worked on after "
             "this long, post a short, silent “working on it” line. It is deleted once the "
-            "answer is sent, or shows the error if the run fails. 0 turns it off; other "
-            "replies only show “typing…”.",
+            "answer is sent, or shows the error if the run fails. Set to 0 to turn off "
+            "the progress message.",
             "int", 8, min=0, max=120),
     Setting("behaviour.pending_leave_hours", "behaviour", "Leave pending groups after (hours)",
             "Leave a group that nobody approved after this many hours. 0 never leaves.",

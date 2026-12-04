@@ -8,6 +8,8 @@ Reviewed and updated: 2026-10-02 against the repository and current provider doc
 
 Related plan: [Bot rework plan](BOT_REWORK_PLAN.md).
 
+The [Hermes research integration plan](HERMES_RESEARCH_PLAN.md) describes the Raphael-backed implementation for the deployed Hermes setup.
+
 ## Review: what still applies
 
 The feature remains relevant: Naruto can search chat history and memory, but has no web search provider, tool or settings. Keep SearXNG, short source-backed answers, conservative automatic use and bounded page reading. The changes needed are integration details, rather than a different search product.

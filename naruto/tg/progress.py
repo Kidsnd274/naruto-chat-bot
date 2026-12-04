@@ -8,8 +8,8 @@ prompt from scratch. When such a run is still going after a while
 silently as a reply to the request. It says when the run reaches a stage
 the runner knows about (reading further back, writing the answer). Once the
 answer is sent, the placeholder is deleted; when the run fails, it turns
-into the error message and stays. Faster runs and other skills only show
-"typing…". The responder decides all of this, never the model.
+into the error message and stays. Reactions on the request also show when
+the responder is working and when the answer has arrived.
 """
 
 import asyncio
@@ -59,6 +59,19 @@ class Progress:
         self._sending = False
         self._task = (asyncio.create_task(self._post_later(after_seconds))
                       if after_seconds > 0 else None)
+
+    async def react(self, emoji: str | None) -> bool:
+        """Replace or clear our reaction on the original group message."""
+        if not self.reply_to:
+            return False
+        try:
+            async with asyncio.timeout(2):
+                return await self.telegram.set_message_reaction(
+                    chat_id=self.chat_id, message_id=self.reply_to,
+                    reaction=[emoji] if emoji else [])
+        except (TelegramError, TimeoutError) as exc:
+            logger.debug("Couldn't update the reply status reaction: %s", exc)
+            return False
 
     def skill_changed(self, skill: str) -> None:
         """The run's skill: the one it started with, then any hand-over

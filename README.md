@@ -81,6 +81,8 @@ python3 -m venv .venv
 
 **In a group:** mention the bot or reply to one of its messages. Other commands: `/group_info`, `/alias @user name` and `/removealias @user name` (aliases apply in every chat), and `/clearaliases` (owner only). There is no `/clear`: delete stored messages from the chat's page in the web admin.
 
+Where the group allows reactions, Naruto marks your message with 👀 when it starts answering and replaces it with 👌 after it delivers the answer or completes a requested action. Private `/catchup` requests stay quiet.
+
 What it can do when asked, besides chatting:
 
 - **Look things up** further back than the recent messages it sees, including imported history ("what time did Mei say her flight lands?").

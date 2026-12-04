@@ -92,22 +92,31 @@ class Responder:
                 skill=skill, thread_id=topic_of(message),
                 after_seconds=self.services.settings.for_chat(current.chat_id)[
                     "behaviour.progress_after_seconds"])
+            working = False
             try:
-                outcome = await self.run(telegram_bot, current, message, trigger, bot,
-                                         skill=skill, since=since, note=note,
-                                         force_reply=force_reply,
-                                         on_skill=progress.skill_changed,
-                                         on_stage=progress.stage)
-            except Exception:
-                await progress.stop()
-                await self._crashed(current, progress)
-                raise
+                try:
+                    working = await progress.react("👀")
+                    outcome = await self.run(telegram_bot, current, message, trigger, bot,
+                                             skill=skill, since=since, note=note,
+                                             force_reply=force_reply,
+                                             on_skill=progress.skill_changed,
+                                             on_stage=progress.stage)
+                except Exception:
+                    await progress.stop()
+                    await self._crashed(current, progress)
+                    raise
+                finally:
+                    await progress.stop()
+                if not self.still_enabled(current, outcome):
+                    await progress.discard()
+                    return
+                sent = await self.deliver(telegram_bot, current, message, outcome, progress=progress)
+                if outcome.status == "ok" and (sent or (outcome.actions and not outcome.text)):
+                    if await progress.react("👌"):
+                        working = False
             finally:
-                await progress.stop()
-            if not self.still_enabled(current, outcome):
-                await progress.discard()
-                return
-            await self.deliver(telegram_bot, current, message, outcome, progress=progress)
+                if working:
+                    await progress.react(None)
 
     async def _crashed(self, chat: Chat, progress: Progress) -> None:
         """The run raised: a placeholder shows the failure rather than

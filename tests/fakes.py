@@ -118,6 +118,7 @@ class FakeBot:
         self.sent: list[dict] = []
         self.left: list[int] = []
         self.actions: list[tuple] = []
+        self.reactions: list[tuple[int, int, list[str]]] = []
         self.fail_markdown = False
         self.fail_ephemeral = False
         self.fail_rich = False
@@ -209,6 +210,10 @@ class FakeBot:
 
     async def send_chat_action(self, chat_id, action, **kwargs):
         self.actions.append((chat_id, action))
+
+    async def set_message_reaction(self, chat_id, message_id, reaction):
+        self.reactions.append((chat_id, message_id, reaction))
+        return True
 
     async def leave_chat(self, chat_id, **kwargs):
         self.left.append(chat_id)

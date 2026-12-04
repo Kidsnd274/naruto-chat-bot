@@ -25,6 +25,7 @@ from naruto.web import (
     people,
     queue,
     runs,
+    research_status,
     settings_pages,
 )
 from naruto.web.templating import make_templates
@@ -98,5 +99,6 @@ def create_app(services: Services, *, session_secret: str) -> FastAPI:
     app.include_router(lab_api.router)
     app.include_router(lab_pages.router)
     app.include_router(settings_pages.router)
+    app.include_router(research_status.router)
     app.include_router(logs_page.router)
     return app

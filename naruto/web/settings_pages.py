@@ -9,6 +9,7 @@ from naruto.settings.registry import SECTIONS, SettingError
 from naruto.settings.seed import seed_differences
 from naruto.tls import MAX_CERTIFICATE_BYTES, CertificateError, to_pem
 from naruto.web.auth import require_admin
+from naruto.web.research_status import status as research_status
 
 router = APIRouter(dependencies=[Depends(require_admin)])
 ACTOR = "owner (web admin)"
@@ -46,6 +47,7 @@ async def settings_page(request: Request):
         "differences": seed_differences(services.settings, services.chats, services.seed),
         "recent": services.settings.history(limit=15),
         "registry": services.settings.registry,
+        "research": research_status(services),
     }
     return request.app.state.templates.TemplateResponse(request, "settings.html", context)
 

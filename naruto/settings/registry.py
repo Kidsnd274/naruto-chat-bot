@@ -558,6 +558,11 @@ SETTINGS: tuple[Setting, ...] = (
             "answer is sent, or shows the error if the run fails. Set to 0 to turn off "
             "the progress message. A web research lookup is always acknowledged.",
             "int", 8, min=0, max=120),
+    Setting("behaviour.link_preview", "behaviour", "Link previews",
+            "The preview under a link in the bot's answers. small: shrink the first link's "
+            "picture (Telegram can't shrink every site's preview; those stay as they are). "
+            "normal: Telegram's usual preview. off: no previews.",
+            "choice", "small", choices=("small", "normal", "off")),
     Setting("behaviour.pending_leave_hours", "behaviour", "Leave pending groups after (hours)",
             "Leave a group that nobody approved after this many hours. 0 never leaves.",
             "int", 0, min=0, max=24 * 365),
@@ -581,6 +586,7 @@ PER_CHAT: frozenset[str] = frozenset({
     "board.ping_questions",
     "media.enabled",
     "behaviour.progress_after_seconds",
+    "behaviour.link_preview",
     "research.mode",
 })
 SETTINGS = tuple(replace(s, per_chat=True) if s.key in PER_CHAT else s for s in SETTINGS)

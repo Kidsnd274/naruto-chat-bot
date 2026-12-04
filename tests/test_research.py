@@ -24,6 +24,7 @@ from naruto.settings.seed import collect_seed
 from naruto.tg.progress import LOOKUP_TEXT, lookup_text
 from naruto.tg.recorder import Recorder
 from naruto.tg.responder import Responder
+from naruto.tg.sending import first_url, link_preview
 from naruto.tls import to_pem
 
 ENDPOINT = "http://raphael-a2a:9900"
@@ -235,6 +236,38 @@ async def test_without_endpoint_or_token_it_isnt_ready(services, peer):
     client = research.from_environment(services.settings,
                                        {research.TOKEN_ENV: f" {TOKEN} \n"})
     assert client.ready() and TOKEN not in repr(client)
+
+
+async def test_check_connection_reverifies_without_sending_a_task(client, peer):
+    await client.research("Latest Python?", None, timeout=10)  # identity now cached
+    before = len(peer.requests)
+    seconds = await client.check()
+    assert seconds >= 0 and peer.rpcs and len(peer.rpcs) == 1  # no new task
+    assert [r.url.path for r in peer.requests[before:]] == ["/.well-known/agent-card.json",
+                                                           "/health"]
+
+
+async def test_check_connection_reports_what_is_missing_or_wrong(services):
+    client = A2AResearchClient(services.settings, TOKEN,
+                               transport=FakePeer(token="other").transport())
+    with pytest.raises(ResearchError, match="no endpoint"):
+        await client.check()
+    configure(services)
+    with pytest.raises(ResearchError) as error:
+        await client.check()
+    assert error.value.reason == "unauthorized"
+    with pytest.raises(ResearchError, match="isn't set"):
+        await A2AResearchClient(services.settings, "").check()
+
+
+async def test_a_refused_connection_says_why(services):
+    async def refuse(request):
+        raise httpx.ConnectError("[Errno 111] Connection refused")
+    configure(services)
+    client = A2AResearchClient(services.settings, TOKEN, transport=httpx.MockTransport(refuse))
+    with pytest.raises(ResearchError) as error:
+        await client.check()
+    assert error.value.detail.endswith("ConnectError: [Errno 111] Connection refused")
 
 
 def test_the_research_section_of_config_json_is_seeded(tmp_path):
@@ -805,3 +838,49 @@ async def test_a_cancelled_turn_stops_the_timer(services, wired, bot, clock):
     edits = len(bot.edits)
     await clock.advance(30)
     assert len(bot.edits) == edits == 1
+
+
+# --------------------------------------------------------- link previews
+
+@pytest.mark.parametrize("text, url", [
+    ("See https://www.python.org/downloads/.", "https://www.python.org/downloads/"),
+    ("[Python](https://www.python.org/downloads/) and https://b.example/",
+     "https://www.python.org/downloads/"),
+    ("(https://en.wikipedia.org/wiki/Apple_(fruit))", "https://en.wikipedia.org/wiki/Apple_(fruit)"),
+    ("Read *https://example.com/a_b*!", "https://example.com/a_b"),
+    ("no links here", None),
+])
+def test_the_first_link_is_found_without_its_punctuation(text, url):
+    assert first_url(text) == url
+
+
+def test_link_preview_options_follow_the_setting():
+    small = link_preview("small", "Found it: https://www.python.org/downloads/")
+    assert small.url == "https://www.python.org/downloads/" and small.prefer_small_media
+    assert link_preview("small", "no links") is None
+    assert link_preview("normal", "https://www.python.org/") is None
+    assert link_preview("off", "https://www.python.org/").is_disabled
+
+
+async def test_an_answer_with_a_link_gets_a_small_preview(services, wired, bot, clock):
+    configure(services)
+    services.research = ScriptedResearch()
+    services.llm = ScriptedLLM([ASK], "Python 3.15.2: https://www.python.org/downloads/")
+    await (await mention(wired, bot, services))
+    options = bot.sent[-1]["link_preview_options"]
+    assert options.url == "https://www.python.org/downloads/" and options.prefer_small_media
+    assert bot.sent[0]["text"] == LOOKUP_TEXT and bot.sent[0]["link_preview_options"] is None
+
+    services.settings.set_for_chat(GROUP_ID, "behaviour.link_preview", "off", actor="test")
+    services.llm = ScriptedLLM([ASK], "Again: https://www.python.org/downloads/")
+    await (await mention(wired, bot, services, message_id=7))
+    assert bot.sent[-1]["link_preview_options"].is_disabled
+
+
+async def test_a_failed_lookup_shown_in_the_placeholder_keeps_the_preview_setting(
+        services, wired, bot, clock):
+    configure(services)
+    services.research = ScriptedResearch(ResearchError("failed", "no answer"))
+    services.llm = ScriptedLLM([ASK], "Couldn't check; try https://www.python.org/downloads/")
+    await (await mention(wired, bot, services))
+    assert bot.edits[-1]["link_preview_options"].prefer_small_media

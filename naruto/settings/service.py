@@ -255,6 +255,18 @@ class SettingsService:
                         chat_id, actor, extra={"chat_id": chat_id})
         return removed
 
+    def overrides_of(self, key: str) -> dict[int, Any]:
+        """chat_id -> value, for every chat overriding ``key``."""
+        setting = self.definition(key)
+        values = {}
+        for row in self.db.query("SELECT chat_id, value FROM chat_settings WHERE key = ?",
+                                 (key,)):
+            try:
+                values[row["chat_id"]] = setting.validate(json.loads(row["value"]))
+            except (SettingError, json.JSONDecodeError):
+                continue
+        return values
+
     def chats_overriding(self) -> dict[int, int]:
         """chat_id -> number of overrides, for the Chats page."""
         return {row[0]: row[1] for row in self.db.query(

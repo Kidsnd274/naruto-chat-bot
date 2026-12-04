@@ -218,6 +218,7 @@ class Responder:
             reply_to=message.message_id if reply else None,
             thread_id=topic_of(message),
             on_migrated=self.services.chats.migrate,
+            preview=self.services.settings.for_chat(message.chat_id)["behaviour.link_preview"],
         )
         for sent_message in sent:
             self.recorder.record_sent(sent_message.chat_id, sent_message)

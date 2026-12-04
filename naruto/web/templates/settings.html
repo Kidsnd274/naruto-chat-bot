@@ -29,6 +29,7 @@
     <h2>{{ group.section.title }}</h2>
     {% if group.section.description %}<p class="muted">{{ group.section.description }}</p>{% endif %}
     <div class="settings-grid">
+    {% if group.section.id == "research" and research %}{% include "_research_status.html" %}{% endif %}
     {% for card in group.cards %}
       {% include "_setting.html" %}
     {% endfor %}

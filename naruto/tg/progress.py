@@ -257,8 +257,9 @@ class Progress:
         if placeholder is None:
             return None
         try:
+            preview = self.services.settings.for_chat(self.chat_id)["behaviour.link_preview"]
             edited = await edit_text(self.telegram, placeholder.chat_id, placeholder.message_id,
-                                     text)
+                                     text, preview=preview)
         except TelegramError as exc:
             logger.info("Couldn't turn the progress message into the error: %s", exc)
             return None

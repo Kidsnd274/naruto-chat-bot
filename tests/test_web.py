@@ -391,6 +391,35 @@ def test_a_ca_certificate_can_be_uploaded_as_a_file(admin, services):
     assert services.settings["research.ca_certificate"] == (tls / "ca.crt").read_text()
 
 
+def test_research_status_and_check_connection(admin, services):
+    from test_research import ENDPOINT, TOKEN, FakePeer
+    from naruto.research import A2AResearchClient
+
+    services.research = A2AResearchClient(services.settings, "")
+    html = admin.client.get("/settings").text
+    assert "Check connection" in html and "off for all groups" in html
+    assert "HERMES_RESEARCH_TOKEN isn&#39;t set" in html
+    assert "No lookups until these are fixed: mode, endpoint, token." in html
+
+    services.settings.set("research.endpoint", ENDPOINT, actor="test")
+    services.settings.set_for_chat(CHAT, "research.mode", "auto", actor="test")
+    services.research = A2AResearchClient(services.settings, TOKEN,
+                                          transport=FakePeer().transport())
+    html = admin.client.get("/settings").text
+    assert "off for all groups, except 1 turned on in their own settings" in html
+    assert "Lookups can run." in html
+    ok = admin.post("/research/check", headers={"HX-Request": "true"})
+    assert ok.status_code == 200
+    assert "Connected to Raphael (profile research)" in ok.text
+
+    services.research = A2AResearchClient(services.settings, TOKEN,
+                                          transport=FakePeer(token="other").transport())
+    refused = admin.post("/research/check", headers={"HX-Request": "true"})
+    assert "unauthorized" in refused.text and "docker compose up -d" in refused.text
+    assert TOKEN not in refused.text
+    assert admin.client.post("/research/check").status_code == 403  # needs CSRF
+
+
 def test_checkbox_off_reset_revert_and_history(admin, services):
     admin.post("/settings/media.enabled", {})  # unchecked checkbox sends nothing
     assert services.settings["media.enabled"] is False

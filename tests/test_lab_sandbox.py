@@ -325,6 +325,40 @@ async def test_unsupported_features_are_skipped_not_passed():
     assert result.outcome == "skipped" and "doesn't provide" in result.reason
 
 
+async def test_research_answers_from_the_scenarios_scripted_replies():
+    s = scenario(research=["Python 3.14.2 is current. Sources: https://www.python.org/downloads/",
+                           {"error": "timeout"}],
+                 turns=[{"from": "Bob", "from_id": 8,
+                         "text": "@naruto_bot look up the latest python",
+                         "expect": {"tool_calls": [{"name": "research_web",
+                                                    "arguments": {"question": "python"}}],
+                                    "contains_any": ["3.14"]}},
+                        {"from": "Bob", "from_id": 8, "text": "@naruto_bot and the next one?"}])
+    ask = tool_call("research_web", {"question": "Latest stable python release?"})
+    result, llm = await run(s, [ask], "3.14.2! https://www.python.org/downloads/", [ask],
+                            "The lookup took too long.",
+                            settings={"research.mode": "auto"})
+    first, second = result.turns
+    assert first.outcome == "pass", first.checks
+    assert first.tool_calls[0]["result"].startswith("[Findings from Raphael")
+    assert "- https://www.python.org/downloads/" in first.tool_calls[0]["result"]
+    assert second.tool_calls[0]["result"].startswith("Error: the lookup took too long")
+
+    _, llm = await run(s, "Can't look things up.")  # research.mode is off by default
+    assert "research_web" not in llm.tool_names()
+    unscripted = scenario(turns=[{"from": "Bob", "from_id": 8, "text": "@naruto_bot look it up"}])
+    _, llm = await run(unscripted, "Hm.", settings={"research.mode": "auto"})
+    assert "research_web" not in llm.tool_names()  # nothing scripted: nothing to answer
+
+
+@pytest.mark.parametrize("research", ["text", [""], [{"error": "nope"}],
+                                      [{"text": "a", "input_required": "b"}], [{"foo": 1}]])
+def test_bad_research_replies_are_refused(research):
+    with pytest.raises(ScenarioError, match="research"):
+        scenario(research=research,
+                 turns=[{"from": "Bob", "from_id": 8, "text": "@naruto_bot x"}])
+
+
 async def test_model_server_errors_are_infrastructure_errors():
     s = scenario(turns=[{"from": "Bob", "from_id": 8, "text": "@naruto_bot hi",
                          "expect": {"contains_any": ["hi"]}},

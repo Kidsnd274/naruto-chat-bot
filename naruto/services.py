@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from naruto.lab.service import LabService
     from naruto.memory.history import LiveArchiver
     from naruto.memory.keeper import MemoryKeeper
+    from naruto.research import ResearchClient
     from naruto.tg.access import ChatAccess
 
 
@@ -85,6 +86,8 @@ class Services:
     keeper: "MemoryKeeper | None" = None  # digest and notes upkeep, set by main
     archiver: "LiveArchiver | None" = None  # monthly history of live chat, set by main
     lab: "LabService | None" = None  # the prompt lab, set by main
+    # Web research over A2A, set by main (the lab sets a scripted one); None: no research.
+    research: "ResearchClient | None" = None
     # One history job (an import's stages, a live month) per chat at a time.
     history_locks: defaultdict = field(default_factory=lambda: defaultdict(asyncio.Lock))
 

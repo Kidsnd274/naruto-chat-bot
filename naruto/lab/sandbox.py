@@ -62,6 +62,7 @@ from naruto.lab.checks import (
 from naruto.lab.scenario import Scenario, ScenarioMessage, Turn, parse_duration
 from naruto.llm import ChatResult, LLMClient
 from naruto.model_queue import RequestInfo
+from naruto.research import ResearchError, ResearchResult
 from naruto.services import BotIdentity, Services
 from naruto.settings.registry import SettingError
 from naruto.tg.reminders import ReminderSender
@@ -93,12 +94,46 @@ NOT_SIMULATED = [
     "Telegram rate limits and flaky networks only happen if a scenario simulates a failure.",
 ]
 DEFERRED = [
-    "Web search (planned in plans/WEB_SEARCH_PLAN.md) doesn't exist yet: scenarios that require "
-    "\"web_search\" are skipped.",
+    "Web research (research_web) answers from the scenario's scripted \"research\" replies; the "
+    "real researcher is never asked, and without replies the tool isn't offered. The SearXNG web "
+    "search of plans/WEB_SEARCH_PLAN.md doesn't exist: scenarios that require \"web_search\" "
+    "are skipped.",
     "Simulated streaming isn't built.",
     "Background tasks (digest updates, history summaries, import memory) aren't evaluated, though "
     "model settings a candidate changes apply to them too.",
 ]
+
+
+# ---------------------------------------------------------------- research
+
+class ScriptedResearch:
+    """Stands in for the researcher (Services.research): each lookup takes
+    the scenario's next "research" reply, and the last one repeats."""
+
+    def __init__(self, replies: list, settings):
+        self.replies = list(replies)
+        self.settings = settings
+        self.lookups = 0
+
+    @property
+    def name(self) -> str:
+        return self.settings["research.expected_name"] or "the researcher"
+
+    def ready(self) -> bool:
+        return True
+
+    async def research(self, question: str, url: str | None, *,
+                       timeout: float) -> ResearchResult:
+        reply = self.replies[min(self.lookups, len(self.replies) - 1)]
+        self.lookups += 1
+        ids = {"task_id": f"lab-task-{self.lookups}", "context_id": f"lab-ctx-{self.lookups}"}
+        if isinstance(reply, str):
+            return ResearchResult(reply, **ids)
+        if "error" in reply:
+            raise ResearchError(reply["error"], reply.get("detail") or "scripted failure", **ids)
+        if "input_required" in reply:
+            return ResearchResult(reply["input_required"], input_required=True, **ids)
+        return ResearchResult(reply["text"], **ids)
 
 
 # ------------------------------------------------------------------- model
@@ -391,6 +426,8 @@ class Sandbox:
         self.services = Services.create(bootstrap, self.db)
         self._apply_settings(settings)
         self.services.llm = llm_factory(self.services.settings)
+        if scenario.research:
+            self.services.research = ScriptedResearch(scenario.research, self.services.settings)
         self.bot = BotIdentity(id=BOT_ID, username=scenario.bot_username, name=scenario.bot_name)
         self.services.status.bot = self.bot
         self.bot_user = User(id=BOT_ID, first_name=scenario.bot_name, is_bot=True,

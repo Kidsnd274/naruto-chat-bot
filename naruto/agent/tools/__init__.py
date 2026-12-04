@@ -1,6 +1,15 @@
 """Tools the model can call during a run. Each skill offers a subset."""
 
-from naruto.agent.tools import archive, group, history, media, memory, reminders, skills
+from naruto.agent.tools import (
+    archive,
+    group,
+    history,
+    media,
+    memory,
+    reminders,
+    research,
+    skills,
+)
 from naruto.agent.tools.base import (
     RunState,
     Tool,
@@ -10,7 +19,7 @@ from naruto.agent.tools.base import (
 )
 
 ALL_TOOLS: list[Tool] = [*history.TOOLS, *archive.TOOLS, *group.TOOLS, *memory.TOOLS,
-                         *reminders.TOOLS, *media.TOOLS, *skills.TOOLS]
+                         *reminders.TOOLS, *media.TOOLS, *research.TOOLS, *skills.TOOLS]
 
 __all__ = ["ALL_TOOLS", "RunState", "Tool", "ToolContext", "ToolError", "ToolRegistry",
            "default_registry"]

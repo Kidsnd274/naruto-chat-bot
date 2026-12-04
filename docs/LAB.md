@@ -78,7 +78,7 @@ Exit codes: 0 ok, 1 server error, 2 invalid request, 3 refused (a permission, th
 - reminders coming due between turns;
 - image handling, when the scenario has the image.
 
-**What's simulated:** Telegram itself. Sends, polls, pins and the board are recorded, and a scenario can make them fail.
+**What's simulated:** Telegram itself. Sends, polls, pins and the board are recorded, and a scenario can make them fail. Web research answers from the scenario's scripted `research` replies.
 
 **What doesn't run:**
 - digest upkeep and monthly history summaries (give the scenario a digest or history summaries instead);
@@ -175,6 +175,7 @@ A scenario is a small chat and the turns that address the bot:
   - on the result: `state` (what must exist afterwards: `reminders`, `board`, `notes`, `polls`, `plans`, `pins`);
   - for judges: `judge`, text or `{"good": …, "bad": …}`, which a judge reads but no check uses.
 - **`simulate`:** make Telegram fail, e.g. `{"pin_chat_message": "rights_error"}`. The methods and failures are listed by `capabilities`.
+- **`research`:** what the web researcher (`research_web`, [plan](../plans/HERMES_RESEARCH_PLAN.md)) answers, one reply per lookup in order, the last repeating: findings text (with its source URLs), `{"input_required": "Which country?"}` for a question back, or `{"error": "timeout"}` (also `unavailable`, `busy`, `failed`, …) for a failed lookup. The real researcher is never asked. Without `research` the tool isn't offered, and with it the tool still needs `research.mode` other than `off` (in the scenario's or the candidate's `settings`).
 - **`requires`:** a feature or tool the scenario needs, e.g. `["vision"]` or `["web_search"]`. If it's missing, the attempt is `skipped`, not passed.
 - **`skill`** forces a skill instead of routing the request like the bot does. That makes the scenario a *focused experiment*, and reports say so.
 

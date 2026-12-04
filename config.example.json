@@ -9,5 +9,12 @@
         "top_k": 40,
         "min_p": 0.05,
         "repeat_penalty": 1.1
+    },
+    "research": {
+        "mode": "off",
+        "endpoint": "http://raphael-a2a:9900",
+        "expected_profile": "research",
+        "expected_name": "Raphael",
+        "timeout_seconds": 120
     }
 }

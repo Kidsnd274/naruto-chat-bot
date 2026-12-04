@@ -230,7 +230,8 @@ async def scenario_from_attempt(scenario: Scenario, turns: list[dict], settings:
             "turns": [_turn_dict(target, last_answer, turn_expect)],
             "provenance": provenance,
         }
-        for key, value in (("simulate", scenario.simulate), ("requires", scenario.requires),
+        for key, value in (("simulate", scenario.simulate), ("research", scenario.research),
+                           ("requires", scenario.requires),
                            ("rubric", scenario.rubric), ("settings", scenario.settings),
                            ("skill", scenario.skill)):
             if value:

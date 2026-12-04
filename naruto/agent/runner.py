@@ -35,7 +35,7 @@ from naruto.agent.text import (
     without_images,
 )
 from naruto.agent.tools import RunState, ToolContext, ToolRegistry, default_registry
-from naruto.agent.tools.base import timed
+from naruto.agent.tools.base import LookupProgress, timed
 from naruto.agent.tools.group import POSTING_TOOLS
 from naruto.db.chats import Chat
 from naruto.db.messages import StoredMessage
@@ -84,6 +84,7 @@ class RunRequest:
     # reads further back in the chat (the next request reads what it found),
     # "writing" for a request after other tools, or once no tools are left.
     on_stage: Callable[[str], None] | None = None
+    lookup_progress: LookupProgress | None = None  # shows a research lookup in the chat
 
 
 @dataclass
@@ -95,6 +96,7 @@ class RunOutcome:
     fallback: bool = False  # text is a canned failure message, not the model's
     error: str | None = None
     actions: list[str] = field(default_factory=list)
+    research_failed: bool = False  # a research lookup ran and found nothing
 
 
 class AgentRunner:
@@ -116,8 +118,10 @@ class AgentRunner:
             trigger_row_id=request.trigger.id or None,  # 0: an ephemeral command, not stored
             trigger_message_id=request.trigger_message_id, user_id=request.trigger.sender_id)
         state = RunState(run_id=run_id, max_model_requests=settings["agent.max_model_requests"])
+        deadline = settings["agent.deadline_seconds"]
+        state.deadline = asyncio.get_running_loop().time() + deadline
         try:
-            async with asyncio.timeout(settings["agent.deadline_seconds"]):
+            async with asyncio.timeout(deadline):
                 return await self._loop(request, state)
         except TimeoutError:
             logger.warning("Run %s hit the %s s deadline", run_id,
@@ -137,8 +141,9 @@ class AgentRunner:
             request.on_skill(skill.name)
         services = self.services
         settings = services.settings.for_chat(request.chat.chat_id)
-        allowed = list(skill.tools) if settings["agent.max_tool_calls"] else []
-        tools = self.registry.schemas(allowed)
+        allowed = (self.registry.offered(skill.tools, services, settings)
+                   if settings["agent.max_tool_calls"] else [])
+        tools = self.registry.schemas(allowed, settings)
         reserved = estimate_text_tokens(json.dumps(tools)) if tools else 0
         prompt = builder.build(request.chat, request.trigger, bot=request.bot,
                                images=request.images, skill=skill.name, since=since,
@@ -154,7 +159,8 @@ class AgentRunner:
         context = ToolContext(services=services, telegram=self.telegram, chat=request.chat,
                               trigger=request.trigger, bot=request.bot, builder=builder,
                               state=state, skill=skill.name, window_ids=prompt.window_ids,
-                              record_sent=self.record_sent)
+                              record_sent=self.record_sent,
+                              lookup_progress=request.lookup_progress)
         return prompt, list(prompt.messages), allowed, tools, context
 
     async def _loop(self, request: RunRequest, state: RunState) -> RunOutcome:
@@ -464,4 +470,5 @@ class AgentRunner:
             fields.update(latency_ms=totals["latency_ms"], usage=usage or None)
         self.services.runs.update(state.run_id, **fields)
         return RunOutcome(run_id=state.run_id, status=status, text=text, threaded=threaded,
-                          fallback=fallback, error=error, actions=list(state.actions))
+                          fallback=fallback, error=error, actions=list(state.actions),
+                          research_failed=state.research_failed)

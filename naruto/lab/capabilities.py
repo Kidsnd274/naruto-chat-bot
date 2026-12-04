@@ -66,6 +66,10 @@ def _tool_support(name: str) -> str:
                 "it fail with the scenario's \"simulate\"")
     if name in NEEDS_IMAGE:
         return "needs the image in the scenario (\"image\" on the message); skipped otherwise"
+    if name == "research_web":
+        return ("answered by the scenario's scripted \"research\" replies (the real researcher "
+                "is never asked); offered only when the scenario has them and research.mode "
+                "isn't off")
     return "runs on the sandbox's data"
 
 
@@ -126,6 +130,9 @@ def capabilities(lab) -> dict:
             "state": list(scenario.STATE_KEYS), "media": list(scenario.MEDIA_KINDS),
             "simulate": {"methods": list(scenario.SIMULATED_METHODS),
                          "failures": list(scenario.SIMULATED_FAILURES)},
+            "research": {"reply": "findings text, or {\"text\": ...}, {\"input_required\": "
+                                  "question} or {\"error\": failure, \"detail\": ...}",
+                         "failures": list(scenario.RESEARCH_FAILURES)},
             "requires": ["vision", *sorted(registry.tools)],
             "images": "inline, as data: URIs (data:image/png;base64,...)",
             "example": EXAMPLE,

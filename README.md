@@ -33,13 +33,14 @@ cp .env.example .env
 | `DATABASE_PATH` | SQLite file | `data/naruto.db` (`/data/naruto.db` in Docker) |
 | `WEB_HOST` | Web admin bind address | `127.0.0.1` (`0.0.0.0` inside Docker) |
 | `WEB_PORT` | Web admin port | `8765` |
+| `HERMES_RESEARCH_TOKEN` | Bearer token for web research by a Hermes agent over A2A ([plan](plans/HERMES_RESEARCH_PLAN.md)). The endpoint and mode are settings (Settings → Research). | *unset* (research off) |
 
 ### 3. First start: seeding from the old configuration
 
 On the very first start (empty database) the bot copies these into the database once:
 
 - `OPENAI_BASE_URL`, `OPENAI_MODEL`, `MEDIA_ENABLED`, `MAX_MODEL_TOKENS`, `MAX_MEDIA_BYTES`, `ESTIMATED_IMAGE_TOKENS` from the environment,
-- `model_params`, `max_model_tokens`, `max_media_bytes`, `estimated_image_tokens` and `whitelisted_groups` (which become enabled groups) from `config.json` (see [`config.example.json`](config.example.json)),
+- `model_params`, `max_model_tokens`, `max_media_bytes`, `estimated_image_tokens`, the `research` section and `whitelisted_groups` (which become enabled groups) from `config.json` (see [`config.example.json`](config.example.json)),
 - the persona from `system_prompt.md`, if that file exists and is not empty.
 
 After that these sources are ignored; the Settings page shows a notice when they no longer match the database. Without them the defaults apply: the endpoint defaults to `http://localhost:8080/v1`, and an empty model name uses the first model the server lists.

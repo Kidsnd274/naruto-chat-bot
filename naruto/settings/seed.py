@@ -26,6 +26,7 @@ SEED_ACTOR = "seed"
 
 _MODEL_PARAMS = ("temperature", "top_p", "top_k", "min_p", "repeat_penalty",
                  "chat_template_kwargs")
+_RESEARCH = ("mode", "endpoint", "expected_profile", "expected_name", "timeout_seconds")
 _MIB = 1024 * 1024
 
 
@@ -111,6 +112,11 @@ def collect_seed(
     if image_tokens is None:
         image_tokens, source = _int_or_none(raw.get("estimated_image_tokens")), "config.json"
     put("media.estimated_image_tokens", image_tokens, source)
+
+    research = raw.get("research")
+    if isinstance(research, dict):
+        for name in _RESEARCH:
+            put(f"research.{name}", research.get(name), "config.json")
 
     try:
         persona = Path(system_prompt_path).read_text(encoding="utf-8").strip()

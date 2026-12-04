@@ -185,6 +185,10 @@ SECTIONS: tuple[Section, ...] = (
             "The prompt lab: experiments with the bot's prompts and model parameters, run in "
             "sandboxes by you or an external agent (docs/LAB.md). Nothing changes the live bot "
             "until a candidate is activated."),
+    Section("research", "Research",
+            "Public web lookups delegated to a Hermes research agent (Raphael) over A2A "
+            "(plans/HERMES_RESEARCH_PLAN.md). The access token is HERMES_RESEARCH_TOKEN in .env; "
+            "it is never stored here."),
     Section("board", "Board", "The pinned board of plans, decisions and open questions."),
     Section("import", "Import", "Telegram Desktop history import."),
     Section("media", "Media", "Photos, stickers and other visual media."),
@@ -450,6 +454,29 @@ SETTINGS: tuple[Setting, ...] = (
     Setting("lab.default_budget", "lab", "Default budget",
             "The budget of a run that doesn't set its own: attempts, model requests and hours.",
             "json", {"attempts": 60, "model_requests": 300, "hours": 4}),
+    # ------------------------------------------------------------ research
+    Setting("research.mode", "research", "Research",
+            "off: no web lookups. asked_only: the bot looks something up only when someone asks "
+            "it to find, check or read something public. auto: also when the answer depends on "
+            "a recent fact or something it doesn't know. One lookup per message, in mentions "
+            "and replies (banter) and plans; background work never looks anything up.",
+            "choice", "off", choices=("off", "asked_only", "auto")),
+    Setting("research.endpoint", "research", "Endpoint",
+            "Root URL of the research agent's A2A listener, e.g. http://raphael-a2a:9900. "
+            "Empty turns research off.",
+            "str", ""),
+    Setting("research.expected_profile", "research", "Expected profile",
+            "The Hermes profile the endpoint's root must report on /health. Any other profile "
+            "and no lookup is sent.",
+            "str", "research", min=1),
+    Setting("research.expected_name", "research", "Expected agent name",
+            "The name the endpoint's Agent Card and root must have. The model also knows the "
+            "researcher by this name.",
+            "str", "Raphael", min=1, max=60),
+    Setting("research.timeout_seconds", "research", "Lookup time limit (seconds)",
+            "Longest wait for one lookup. It is also kept 20 seconds inside the run deadline "
+            "(Agent limits), so the bot has time to write the answer.",
+            "int", 120, min=10, max=600),
     # --------------------------------------------------------------- board
     Setting("board.format", "board", "Board format",
             "rich: a Telegram rich message (headings and lists). html: a plain "
@@ -504,7 +531,7 @@ SETTINGS: tuple[Setting, ...] = (
             "When a summary, plan or list of open questions is still being worked on after "
             "this long, post a short, silent “working on it” line. It is deleted once the "
             "answer is sent, or shows the error if the run fails. Set to 0 to turn off "
-            "the progress message.",
+            "the progress message. A web research lookup is always acknowledged.",
             "int", 8, min=0, max=120),
     Setting("behaviour.pending_leave_hours", "behaviour", "Leave pending groups after (hours)",
             "Leave a group that nobody approved after this many hours. 0 never leaves.",
@@ -529,6 +556,7 @@ PER_CHAT: frozenset[str] = frozenset({
     "board.ping_questions",
     "media.enabled",
     "behaviour.progress_after_seconds",
+    "research.mode",
 })
 SETTINGS = tuple(replace(s, per_chat=True) if s.key in PER_CHAT else s for s in SETTINGS)
 

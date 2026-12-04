@@ -2,6 +2,29 @@
 
 Proposed for Naruto on 2026-11-30. A Telegram user can ask Naruto to look something up, or Halogen can decide during a reply that it needs outside evidence. Naruto owns the conversation, Raphael researches one self-contained question, and Naruto replies with the findings and source links.
 
+## Implementation status
+
+Naruto's side was implemented on 2026-12-04 on branch `hermes_research`. It was tested against a fake peer that follows the upstream adapter's wire format, not against the deployed Hermes. Research stays off until Settings → Research has a mode and an endpoint and `HERMES_RESEARCH_TOKEN` is set, so merging changes nothing on its own.
+
+| Part | Where |
+| --- | --- |
+| A2A client: identity check (Agent Card name, authenticated `/health` root entry with `profile` and `name`), v1 `SendMessage`, `GetTask` for an unfinished task, error mapping, no automatic resend | [naruto/research.py](../naruto/research.py) |
+| `research_web(question, url?)`: mode, URL, time and one-per-turn checks; findings returned untrusted with sources first; a `research` trace step with the task and context IDs | [naruto/agent/tools/research.py](../naruto/agent/tools/research.py) |
+| Offered in `banter` and `plan` only, and only when the chat's mode isn't `off` and a client is ready; the description follows the mode | [skills](../naruto/agent/skills.py), [runner](../naruto/agent/runner.py) |
+| Settings `research.mode` (per chat), `research.endpoint`, `research.expected_profile`, `research.expected_name`, `research.timeout_seconds`; `research` section of `config.json` seeded on first start | [registry](../naruto/settings/registry.py), [seed](../naruto/settings/seed.py) |
+| Acknowledgement, 5-second timer and wording, edit throttling, cleanup; a lookup that finds nothing turns the placeholder into the answer | [progress](../naruto/tg/progress.py), [responder](../naruto/tg/responder.py) |
+| Prompt lab: a scenario's `research` replies stand in for Raphael | [sandbox](../naruto/lab/sandbox.py), [docs/LAB.md](../docs/LAB.md) |
+| Tests: transport against a fake peer, tool rules, two groups, fake-clock timer cases | [tests/test_research.py](../tests/test_research.py) |
+
+Choices made during implementation:
+
+- `asked_only` and `auto` differ only in the tool description the model sees. No keyword filter gates `asked_only`.
+- The identity check runs before the first lookup, again every 10 minutes, and after a connection or HTTP failure. A mismatch fails that lookup and is logged; there is no separate check button in the web admin.
+- The acknowledgement is posted even when *Progress message after* is 0, because the plan requires it for lookups.
+- The text sent to Raphael (`REQUEST_TEXT` in `naruto/research.py`) asks for about 200 words, a `Sources:` list, a preview-vs-read distinction, and a reply starting with `[INPUT_REQUIRED]` for a question back, which Hermes maps to `input-required`. It and the tool description are new model-facing wording in code; no prompt file or prompt setting changed.
+
+Still to do, outside this repository or against the live services: steps 1–5 below on the Hermes side, and the reachability, routing, correlation and Telegram checks under [Verification](#verification).
+
 ## Connect to the deployed profile
 
 The main `hermes` container hosts Kevin (`default`) and Raphael (`research`) under one multiplexing gateway. Raphael uses ChatGPT via `openai-codex`. `research-runner` is Raphael’s SSH execution environment. Inbound A2A is enabled for `research`, per the deployment owner. Endpoint reachability and routing still need verification from Naruto’s runtime. [Deployment architecture](/home/samueltee/docker-compose-files/hermes/planning/Architecture.md) · [Hermes A2A guide](https://hermes-agent.nousresearch.com/docs/user-guide/messaging/a2a)

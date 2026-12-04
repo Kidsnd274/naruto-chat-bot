@@ -24,7 +24,7 @@ import contextlib
 import logging
 import math
 
-from telegram import Message
+from telegram import Message, MessageEntity
 from telegram.error import TelegramError
 
 from naruto.services import Services
@@ -44,24 +44,26 @@ STAGES = {
     "writing": "✍️ Writing it up…",
 }
 STAGE_EDIT_SECONDS = 5.0  # at most one edit this often
-LOOKUP_TEXT = "Let me look that up."
+LOOKUP_TEXT = "🔎 Let me look that up."
 LOOKUP_TICK_SECONDS = 5
-# The timer's wording from so many seconds on, followed by "(35s)".
-LOOKUP_WORDING = (
-    (90, "Should’ve sent a shadow clone…"),
-    (60, "Good things take time… even instant ramen."),
-    (30, "Still searching… does this count as a training arc?"),
-    (5, "Let me look that up…"),
-)
+LOOKUP_DEFAULTS = {
+    "0": LOOKUP_TEXT,
+    "30": "🔍 Still on the case. My patience is getting a workout.",
+    "60": "🍜 Still waiting. I could’ve put the kettle on.",
+    "90": "🥷 Counting this as patience training.",
+}
+LONG_LOOKUP_TEXT = "🔎 Still waiting for the research to come back."
 
 
-def lookup_text(elapsed: float) -> str:
-    """The progress text ``elapsed`` seconds into a lookup."""
+def lookup_text(elapsed: float, lines: dict[str, str] | None = None) -> str:
+    """The active line and, from the first tick, its elapsed-time footer."""
     seconds = int(elapsed // LOOKUP_TICK_SECONDS) * LOOKUP_TICK_SECONDS
-    for start, words in LOOKUP_WORDING:
-        if seconds >= start:
-            return f"{words} ({seconds}s)"
-    return LOOKUP_TEXT
+    if seconds >= 120:
+        words = LONG_LOOKUP_TEXT
+    else:
+        slot = str(seconds // 30 * 30)
+        words = (lines or {}).get(slot, LOOKUP_DEFAULTS[slot])
+    return f"{words}\n{seconds}s elapsed" if seconds else words
 
 
 class LoopClock:
@@ -90,6 +92,7 @@ class Progress:
         self._stage: str | None = None  # the latest stage reported
         self._shown = ""  # the placeholder's text
         self._shown_at = 0.0  # clock time it was posted or last edited
+        self._lookup_lines: dict[str, str] = {}
         self._lookup_at: float | None = None  # clock time a pending lookup started
         self._stopped = False
         self._editing = False
@@ -129,11 +132,12 @@ class Progress:
             self._stage = name
             self._drive_edits()
 
-    def lookup_started(self) -> None:
+    def lookup_started(self, lines: dict[str, str]) -> None:
         """A research lookup went out: acknowledge it now and keep the time.
         Posting doesn't hold up the lookup (it runs in its own task)."""
         if self._stopped:
             return
+        self._lookup_lines = lines
         self._lookup_at = self.clock.time()
         self._stage = None  # what came before the lookup is over
         if self.message is not None:
@@ -146,7 +150,7 @@ class Progress:
         if task is not None:
             task.cancel()  # no other placeholder: this is the one
         self._sending = True  # stop() waits for it, even if the run ends first
-        self._task = asyncio.create_task(self._post(LOOKUP_TEXT))
+        self._task = asyncio.create_task(self._post(lookup_text(0, lines), lookup=True))
 
     async def lookup_finished(self) -> None:
         """The lookup is over: the timer stops. An edit being sent is
@@ -163,7 +167,7 @@ class Progress:
     def _wanted(self) -> str | None:
         """What the placeholder should say now (None: leave it)."""
         if self._lookup_at is not None:
-            return lookup_text(self.clock.time() - self._lookup_at)
+            return lookup_text(self.clock.time() - self._lookup_at, self._lookup_lines)
         return STAGES.get(self._stage) if self._stage else None
 
     def _drive_edits(self) -> None:
@@ -188,11 +192,16 @@ class Progress:
                 if wait > 0:
                     await self.clock.sleep(wait)
                     continue  # the stage or the timer may have moved on meanwhile
+                options = {}
+                if self._lookup_at is not None and "\n" in text:
+                    line, footer = text.split("\n")
+                    offset = len((line + "\n").encode("utf-16-le")) // 2
+                    options["entities"] = [MessageEntity("italic", offset, len(footer))]
                 self._editing = True
                 try:
                     await self.telegram.edit_message_text(
                         chat_id=self.message.chat_id, message_id=self.message.message_id,
-                        text=text)
+                        text=text, **options)
                 except TelegramError as exc:
                     logger.info("Couldn't update the progress message: %s", exc)
                 finally:
@@ -207,16 +216,16 @@ class Progress:
         await self._slow.wait()  # a hand-over may still come
         await self._post(PLACEHOLDERS[self.skill])
 
-    async def _post(self, text: str) -> None:
+    async def _post(self, text: str, *, lookup: bool = False) -> None:
         self._sending = True
         started = self.clock.time()
         try:
             sent = await send_text(self.telegram, self.chat_id, text, reply_to=self.reply_to,
-                                   thread_id=self.thread_id, silent=True)
+                                   thread_id=self.thread_id, silent=True, plain=lookup)
             self.message = sent[0] if sent else None
             self._shown = text
             # A lookup that started while this was sent is acknowledged at once.
-            self._shown_at = (-math.inf if self._lookup_at is not None and text != LOOKUP_TEXT
+            self._shown_at = (-math.inf if self._lookup_at is not None and not lookup
                               else started)
         except TelegramError as exc:
             logger.info("Couldn't post the progress message: %s", exc)

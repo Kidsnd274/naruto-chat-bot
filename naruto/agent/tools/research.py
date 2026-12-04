@@ -14,6 +14,8 @@ import logging
 import re
 from urllib.parse import urlsplit
 
+import emoji
+
 from naruto.agent.tools.base import Tool, ToolContext, ToolError, params, timed
 from naruto.research import ResearchError
 
@@ -47,6 +49,37 @@ _WHEN = {
         "on a recent or time-sensitive public fact (prices, versions, schedules, news) or on "
         "something you don't reliably know."),
 }
+
+
+STATUS_SLOTS = ("0", "30", "60", "90")
+_STATUS_PROMPT = (
+    "Write four short, standalone, lighthearted and amusing status lines in your voice, one "
+    "per elapsed-second key. Each is about searching, working on the request or waiting. "
+    "At 0, explicitly say you are looking it up, searching or checking. Vary the jokes. "
+    "Use a detail from the question when it fits. For serious topics be gentle. Use exactly "
+    "one emoji per line. Leave out timestamps, invented findings, milestones and promises."
+)
+_LOOKUP_VERB = re.compile(
+    r"\b(?:search(?:ing)?|check(?:ing)?|look(?:ing)?\s+(?:into|up)\b|"
+    r"look(?:ing)?\s+(?:it|that|this|[^.!?\n]{1,50}?)\s+up)\b", re.I)
+
+
+def prepare_arguments(args: dict) -> dict:
+    """Discard unusable optional copy before normal tool argument validation."""
+    raw = args.get("status_lines")
+    lines = {}
+    if isinstance(raw, dict):
+        for slot in STATUS_SLOTS:
+            line = raw.get(slot)
+            if not isinstance(line, str) or len(line.splitlines()) != 1:
+                continue
+            line = line.strip()
+            if not line or len(line) > 120 or emoji.emoji_count(line) != 1:
+                continue
+            if slot == "0" and not _LOOKUP_VERB.search(line):
+                continue
+            lines[slot] = line
+    return {**args, "status_lines": lines}
 
 
 def offered(services, settings) -> bool:
@@ -153,7 +186,7 @@ async def research_web(ctx: ToolContext, args: dict) -> str:
     progress = ctx.lookup_progress
     elapsed = timed()
     if progress is not None:
-        progress.lookup_started()
+        progress.lookup_started(args.get("status_lines", {}))
     try:
         result = await client.research(question, url, timeout=timeout)
         step.update(status="input-required" if result.input_required else "ok",
@@ -184,6 +217,9 @@ TOOLS = [
         "research_web",
         _ABOUT.format(name="the researcher") + _WHEN["asked_only"],
         params({
+            "status_lines": {"type": "object", "description": _STATUS_PROMPT,
+                             "properties": {slot: {"type": "string", "maxLength": 120}
+                                            for slot in STATUS_SLOTS}},
             "question": {"type": "string", "maxLength": MAX_QUESTION_CHARS,
                          "description": "The question, complete on its own, e.g. 'What is the "
                                         "latest stable release of Python?'"},
@@ -193,5 +229,6 @@ TOOLS = [
         research_web,
         offered=offered,
         describe=describe,
+        prepare_arguments=prepare_arguments,
     ),
 ]

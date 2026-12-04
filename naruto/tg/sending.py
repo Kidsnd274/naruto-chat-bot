@@ -123,11 +123,13 @@ def topic_of(message) -> int | None:
 
 
 async def _send_one(bot, chat_id: int, text: str, reply_to: int | None, *,
-                    markdown: str | None = None, **options) -> Message:
+                    markdown: str | None = None, plain: bool = False, **options) -> Message:
     """Send ``markdown`` (default ``text``) as Markdown, or ``text`` as plain
     text if Telegram can't parse it."""
     reply = (ReplyParameters(message_id=reply_to, allow_sending_without_reply=True)
              if reply_to is not None else None)
+    if plain:
+        return await bot.send_message(chat_id=chat_id, text=text, reply_parameters=reply, **options)
     try:
         return await bot.send_message(chat_id=chat_id, text=markdown or text,
                                       parse_mode="Markdown", reply_parameters=reply, **options)
@@ -146,6 +148,7 @@ async def send_text(
     reply_to: int | None = None,
     thread_id: int | None = None,
     silent: bool = False,
+    plain: bool = False,
     on_migrated=None,
     preview: str | None = None,
 ) -> list[Message]:
@@ -163,7 +166,7 @@ async def send_text(
     sent = []
     for index, chunk in enumerate(split_message(text)):
         target_reply = reply_to if index == 0 else None
-        chunk_options = dict(options, markdown=_formatted(preview, chunk))
+        chunk_options = dict(options, markdown=_formatted(preview, chunk), plain=plain)
         preview_options = link_preview(preview, chunk)
         if preview_options is not None:
             chunk_options["link_preview_options"] = preview_options

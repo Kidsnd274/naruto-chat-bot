@@ -56,7 +56,7 @@ class RunState:
 class LookupProgress(Protocol):
     """Shows people that a slow outside lookup is under way (tg.progress)."""
 
-    def lookup_started(self) -> None:
+    def lookup_started(self, lines: dict[str, str]) -> None:
         """Acknowledge the lookup and start the timer; doesn't wait for Telegram."""
 
     async def lookup_finished(self) -> None:
@@ -96,6 +96,8 @@ class Tool:
     offered: Callable[[Any, Any], bool] | None = None
     # The description for this chat's settings, when it depends on them.
     describe: Callable[[Any], str] | None = None
+
+    prepare_arguments: Callable[[dict], dict] | None = None
 
     def schema(self, settings=None) -> dict:
         description = (self.describe(settings) if self.describe is not None
@@ -174,6 +176,8 @@ def _check_object(value: dict, spec: dict, where: str) -> dict:
 
 
 def validate_arguments(tool: Tool, arguments: dict) -> dict:
+    if tool.prepare_arguments is not None:
+        arguments = tool.prepare_arguments(arguments)
     return _check_object(arguments, tool.parameters, "")
 
 

@@ -492,7 +492,10 @@ async def test_the_description_follows_the_mode(services, scripted, mode, phrase
                if t["function"]["name"] == "research_web"]
     assert phrase in tool["function"]["description"]
     assert "Raphael" in tool["function"]["description"]
-    assert set(tool["function"]["parameters"]["properties"]) == {"question", "url"}
+    parameters = tool["function"]["parameters"]
+    assert set(parameters["properties"]) == {"question", "url", "status_lines"}
+    assert parameters["required"] == ["question"]
+    assert set(parameters["properties"]["status_lines"]["properties"]) == {"0", "30", "60", "90"}
 
 
 async def test_the_plan_skill_has_it_and_summaries_dont(services, scripted):
@@ -671,14 +674,12 @@ async def mention(wired, bot, services, text="@naruto_bot look up the latest pyt
 
 
 def test_the_timer_wording():
-    assert lookup_text(0) == lookup_text(4.9) == LOOKUP_TEXT == "Let me look that up."
-    assert lookup_text(5) == "Let me look that up… (5s)"
-    assert lookup_text(29.9) == "Let me look that up… (25s)"
-    assert lookup_text(30) == "Still searching… does this count as a training arc? (30s)"
-    assert lookup_text(47) == "Still searching… does this count as a training arc? (45s)"
-    assert lookup_text(60) == "Good things take time… even instant ramen. (60s)"
-    assert lookup_text(90) == "Should’ve sent a shadow clone… (90s)"
-    assert lookup_text(118) == "Should’ve sent a shadow clone… (115s)"
+    assert lookup_text(0) == lookup_text(4.9) == LOOKUP_TEXT == "🔎 Let me look that up."
+    assert lookup_text(5) == f"{LOOKUP_TEXT}\n5s elapsed"
+    assert lookup_text(29.9) == f"{LOOKUP_TEXT}\n25s elapsed"
+    assert lookup_text(30).endswith("\n30s elapsed")
+    assert lookup_text(118).endswith("\n115s elapsed")
+    assert lookup_text(120) == "🔎 Still waiting for the research to come back.\n120s elapsed"
 
 
 async def test_a_quick_lookup_gets_just_the_acknowledgement(services, scripted, wired, bot,
@@ -706,18 +707,29 @@ async def test_a_slow_lookup_shows_a_timer_on_the_same_message(services, wired, 
     configure(services)
     gate = asyncio.Event()
     services.research = ScriptedResearch(gate=gate)
-    services.llm = ScriptedLLM([ASK], "Found it! https://www.python.org/downloads/")
+    lines = {"0": "👨‍🍳 Looking up *Python* now.", "30": "🥷 Still on the case.",
+             "60": "🍜 Still waiting for that noodle timer.", "90": "🕰️ Patience training again."}
+    question, url = "What is the latest Python?", "https://www.python.org/"
+    call = tool_call("research_web", {"question": question, "url": url, "status_lines": lines})
+    services.llm = ScriptedLLM([call], "Found it! https://www.python.org/downloads/")
     task = await mention(wired, bot, services)
     await settle()
-    assert [s["text"] for s in bot.sent] == [LOOKUP_TEXT]
-    await clock.advance(95)
-    texts = [e["text"] for e in bot.edits]
-    assert texts == [lookup_text(s) for s in range(5, 96, 5)]
-    assert texts[5] == "Still searching… does this count as a training arc? (30s)"
-    assert texts[11] == "Good things take time… even instant ramen. (60s)"
-    assert texts[17] == "Should’ve sent a shadow clone… (90s)"
-    assert all(e["message_id"] == 901 for e in bot.edits)
-    assert len(services.research.calls) == 1  # the timer asks Raphael nothing
+    assert [s["text"] for s in bot.sent] == [lines["0"]]
+    assert bot.sent[0]["parse_mode"] is None
+    await clock.advance(125)
+    assert len(bot.edits) == 25
+    for elapsed, edit in zip(range(5, 126, 5), bot.edits, strict=True):
+        expected = (lines[str(elapsed // 30 * 30)] if elapsed < 120
+                    else "🔎 Still waiting for the research to come back.")
+        assert edit["text"] == f"{expected}\n{elapsed}s elapsed"
+        entity, = edit["entities"]
+        assert entity.type == "italic"
+        encoded = edit["text"].encode("utf-16-le")
+        assert encoded[2*entity.offset:2*(entity.offset + entity.length)].decode("utf-16-le") == (
+            f"{elapsed}s elapsed")
+        assert edit["message_id"] == 901
+    request, = services.research.calls
+    assert (request["question"], request["url"]) == (question, url)
 
     gate.set()
     await task
@@ -726,6 +738,28 @@ async def test_a_slow_lookup_shows_a_timer_on_the_same_message(services, wired, 
     assert len(bot.edits) == edits  # stopped with the lookup
     assert bot.sent[-1]["text"].startswith("Found it!") and bot.deleted == [(GROUP_ID, 901)]
     assert bot.reactions == [(GROUP_ID, 6, ["👀"]), (GROUP_ID, 6, ["👌"])]
+
+
+@pytest.mark.parametrize("raw", [
+    "wrong type", {"0": "🥷 Patience training!", "30": "🍜 One noodle at a time."},
+    {"0": "Checking. 🔎🥷", "30": []}, {"0": "Checking without emoji"},
+    {"0": "🔎 Checking" + "a" * 120}, {"0": "🔎 Checking\nseveral lines"},
+])
+async def test_bad_status_copy_does_not_block_research(raw, services, wired, bot, clock):
+    configure(services)
+    gate = asyncio.Event()
+    services.research = ScriptedResearch(gate=gate)
+    call = tool_call("research_web", {"question": "Latest Python?", "status_lines": raw})
+    services.llm = ScriptedLLM([call], "Found it!")
+    task = await mention(wired, bot, services)
+    await settle()
+    assert bot.sent[0]["text"] == LOOKUP_TEXT
+    await clock.advance(30)
+    expected = "🍜 One noodle at a time." if isinstance(raw, dict) and raw.get("30") else None
+    assert bot.edits[-1]["text"] == (f"{expected}\n30s elapsed" if expected else lookup_text(30))
+    gate.set()
+    await task
+    assert len(services.research.calls) == 1 and bot.sent[-1]["text"] == "Found it!"
 
 
 async def test_edits_telegram_refuses_are_skipped(services, wired, bot, clock):

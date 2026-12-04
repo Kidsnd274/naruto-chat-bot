@@ -41,34 +41,76 @@ _URL = re.compile(r"https?://[^\s<>\[\]]+")
 _TRAILING = ".,;:!?'\"*_`"
 
 
-def first_url(text: str) -> str | None:
-    """The first web link in ``text``, without the punctuation or Markdown
-    around it: [title](https://a.b/c) gives https://a.b/c, and a link with
-    balanced parentheses, such as a Wikipedia page, keeps them."""
-    match = _URL.search(text)
-    if match is None:
-        return None
-    url = match.group(0)
+def _clean(url: str) -> str:
+    """A matched link without the punctuation or Markdown after it; a link
+    with balanced parentheses, such as a Wikipedia page, keeps them."""
     while True:
         stripped = url.rstrip(_TRAILING)
         if stripped.endswith(")") and stripped.count("(") < stripped.count(")"):
             stripped = stripped[:-1]
         if stripped == url:
-            return url or None
+            return url
         url = stripped
+
+
+def first_url(text: str) -> str | None:
+    """The first web link in ``text``: [title](https://a.b/c) gives
+    https://a.b/c."""
+    match = _URL.search(text)
+    return (_clean(match.group(0)) or None) if match else None
+
+
+def _bare_links(text: str) -> list[tuple[int, int, str]]:
+    """(start, end, url) of every link written out in ``text``, not ones
+    already inside a Markdown link ([label](url))."""
+    links = []
+    for match in _URL.finditer(text):
+        start = match.start()
+        if text[max(0, start - 2):start] == "](" or text[max(0, start - 1):start] == "[":
+            continue
+        url = _clean(match.group(0))
+        if url:
+            links.append((start, start + len(url), url))
+    return links
+
+
+def source_links(text: str) -> str:
+    """Each link written out in ``text`` as a Markdown link labelled Source
+    (Source 1, Source 2… when there are several; a repeated link keeps its
+    number). Parentheses in a link are escaped so Markdown can't cut it."""
+    links = _bare_links(text)
+    numbers: dict[str, int] = {}
+    for _start, _end, url in links:
+        numbers.setdefault(url, len(numbers) + 1)
+    if not numbers:
+        return text
+    parts, position = [], 0
+    for start, end, url in links:
+        label = "Source" if len(numbers) == 1 else f"Source {numbers[url]}"
+        target = url.replace("(", "%28").replace(")", "%29")
+        parts += [text[position:start], f"[{label}]({target})"]
+        position = end
+    parts.append(text[position:])
+    return "".join(parts)
 
 
 def link_preview(mode: str | None, text: str) -> LinkPreviewOptions | None:
     """Link preview options for a message (Settings → Behaviour → Link
     previews). Telegram only shrinks a preview whose URL is named, so small
-    names the first link, the one Telegram would preview anyway."""
-    if mode == "off":
+    names the first link, the one Telegram would preview anyway. With
+    source_links the links become "Source" links and there's no preview."""
+    if mode in ("off", "source_links"):
         return LinkPreviewOptions(is_disabled=True)
     if mode == "small":
         url = first_url(text)
         if url:
             return LinkPreviewOptions(url=url, prefer_small_media=True)
     return None
+
+
+def _formatted(mode: str | None, text: str) -> str:
+    """The Markdown text to send; the plain-text fallback sends ``text``."""
+    return source_links(text) if mode == "source_links" else text
 
 
 def topic_of(message) -> int | None:
@@ -80,12 +122,15 @@ def topic_of(message) -> int | None:
     return None
 
 
-async def _send_one(bot, chat_id: int, text: str, reply_to: int | None, **options) -> Message:
+async def _send_one(bot, chat_id: int, text: str, reply_to: int | None, *,
+                    markdown: str | None = None, **options) -> Message:
+    """Send ``markdown`` (default ``text``) as Markdown, or ``text`` as plain
+    text if Telegram can't parse it."""
     reply = (ReplyParameters(message_id=reply_to, allow_sending_without_reply=True)
              if reply_to is not None else None)
     try:
-        return await bot.send_message(chat_id=chat_id, text=text, parse_mode="Markdown",
-                                      reply_parameters=reply, **options)
+        return await bot.send_message(chat_id=chat_id, text=markdown or text,
+                                      parse_mode="Markdown", reply_parameters=reply, **options)
     except BadRequest as exc:
         # Usually "can't parse entities": the model wrote unbalanced Markdown.
         logger.warning("Markdown send failed (%s); sending plain text.", exc.message)
@@ -118,7 +163,7 @@ async def send_text(
     sent = []
     for index, chunk in enumerate(split_message(text)):
         target_reply = reply_to if index == 0 else None
-        chunk_options = dict(options)
+        chunk_options = dict(options, markdown=_formatted(preview, chunk))
         preview_options = link_preview(preview, chunk)
         if preview_options is not None:
             chunk_options["link_preview_options"] = preview_options
@@ -142,7 +187,8 @@ async def edit_text(bot, chat_id: int, message_id: int, text: str, *,
     if preview_options is not None:
         options["link_preview_options"] = preview_options
     try:
-        return await bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text,
+        return await bot.edit_message_text(chat_id=chat_id, message_id=message_id,
+                                           text=_formatted(preview, text),
                                            parse_mode="Markdown", **options)
     except BadRequest as exc:
         if "not modified" in str(exc).lower():

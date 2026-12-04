@@ -559,10 +559,11 @@ SETTINGS: tuple[Setting, ...] = (
             "the progress message. A web research lookup is always acknowledged.",
             "int", 8, min=0, max=120),
     Setting("behaviour.link_preview", "behaviour", "Link previews",
-            "The preview under a link in the bot's answers. small: shrink the first link's "
-            "picture (Telegram can't shrink every site's preview; those stay as they are). "
-            "normal: Telegram's usual preview. off: no previews.",
-            "choice", "small", choices=("small", "normal", "off")),
+            "Links in the bot's answers. small: shrink the first link's preview picture "
+            "(Telegram can't shrink every site's preview; those stay as they are). normal: "
+            "Telegram's usual preview. off: no previews. source_links: no previews, and each "
+            "link written out becomes a short “Source” link (Source 1, Source 2… for several).",
+            "choice", "small", choices=("small", "normal", "off", "source_links")),
     Setting("behaviour.pending_leave_hours", "behaviour", "Leave pending groups after (hours)",
             "Leave a group that nobody approved after this many hours. 0 never leaves.",
             "int", 0, min=0, max=24 * 365),

@@ -34,7 +34,9 @@ Naruto runs on another machine on the LAN, so the shared container network in st
 
 Checked on 2026-12-05 from a container on the Hermes network: the Agent Card and authenticated `/health` report Raphael and profile `research`; a test lookup completed in 31 s and matched Raphael's session `20261205_012545_36a6ee25` by context ID. Caddy's `tls internal` certificate for the IP address verified with Naruto's client in a throwaway compose project.
 
-Still to do: plan step 4 matters more now that the listener is reachable over the LAN. The research profile sets no `platform_toolsets.a2a`, and the test lookup used `terminal` (on `research-runner`) for the grounded-citations skill, so a token holder gets Raphael's shell, not just web tools. Deploy the Caddy service, upload `root.crt`, copy `HERMES_RESEARCH_TOKEN` to the Naruto machine's `.env`, and run the Telegram checks under [Verification](#verification).
+The research profile sets no `platform_toolsets.a2a`, and the test lookup used `terminal` (on `research-runner`) for the grounded-citations skill, so a token holder gets Raphael's shell, not just web tools. The owner accepted this on 2026-12-05 because `research-runner` is a sandboxed container; plan step 4 is not being pursued.
+
+Still to do: Deploy the Caddy service, upload `root.crt`, copy `HERMES_RESEARCH_TOKEN` to the Naruto machine's `.env`, and run the Telegram checks under [Verification](#verification).
 
 ## Connect to the deployed profile
 

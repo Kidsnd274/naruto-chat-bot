@@ -1,6 +1,6 @@
 {% set s = card.setting %}
-<article class="card setting{{ ' wide' if s.type in ('text', 'json') else '' }}" id="{{ s.key }}">
-  <form method="post" action="/settings/{{ s.key }}" hx-post="/settings/{{ s.key }}" hx-target="closest .setting" hx-swap="outerHTML">
+<article class="card setting{{ ' wide' if s.type in ('text', 'json', 'certificate') else '' }}" id="{{ s.key }}">
+  <form method="post" action="/settings/{{ s.key }}" hx-post="/settings/{{ s.key }}" hx-target="closest .setting" hx-swap="outerHTML"{% if s.type == "certificate" %} enctype="multipart/form-data" hx-encoding="multipart/form-data"{% endif %}>
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
     <div class="setting-head">
       <label for="input-{{ s.key }}"><strong>{{ s.label }}</strong></label>
@@ -21,6 +21,13 @@
       </select>
     {% elif s.type in ("text", "json") %}
       <textarea id="input-{{ s.key }}" name="value" rows="{{ 14 if s.type == 'text' else 4 }}" class="{{ 'mono' if s.type == 'json' else '' }}" spellcheck="{{ 'true' if s.type == 'text' else 'false' }}">{{ card.form_value }}</textarea>
+    {% elif s.type == "certificate" %}
+      <p class="small">Trusted: <strong>{{ s.display(card.value) }}</strong></p>
+      <label class="small">Certificate file (.crt, .pem or .cer)
+        <input type="file" name="file" accept=".crt,.pem,.cer,.der,application/x-x509-ca-cert,application/x-pem-file">
+      </label>
+      <label class="small" for="input-{{ s.key }}">or paste the PEM text</label>
+      <textarea id="input-{{ s.key }}" name="value" rows="6" class="mono" spellcheck="false" placeholder="-----BEGIN CERTIFICATE-----">{{ card.form_value }}</textarea>
     {% elif s.type in ("int", "float") %}
       <input id="input-{{ s.key }}" name="value" value="{{ card.form_value }}" inputmode="decimal" class="narrow">
     {% else %}

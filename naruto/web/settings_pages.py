@@ -2,10 +2,12 @@
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse
+from starlette.datastructures import UploadFile
 
 from naruto.services import Services
 from naruto.settings.registry import SECTIONS, SettingError
 from naruto.settings.seed import seed_differences
+from naruto.tls import MAX_CERTIFICATE_BYTES, CertificateError, to_pem
 from naruto.web.auth import require_admin
 
 router = APIRouter(dependencies=[Depends(require_admin)])
@@ -67,13 +69,22 @@ async def save_setting(request: Request, key: str):
     services = _services(request)
     _known(services, key)
     form = await request.form()
-    raw = form.get("value")
+    typed = raw = form.get("value")
+    upload = form.get("file")
     try:
+        if (services.settings.definition(key).type == "certificate"
+                and isinstance(upload, UploadFile) and upload.filename):
+            # A chosen file wins over the text box.
+            try:
+                raw = to_pem(await upload.read(MAX_CERTIFICATE_BYTES + 1))
+            except CertificateError as exc:
+                raise SettingError(str(exc)) from None
         services.settings.set_from_form(key, raw, actor=ACTOR)
     except SettingError as exc:
-        # Keep what the owner typed so they can fix it.
-        return _render_card(request, _card(services, key, error=str(exc),
-                                           raw=raw if isinstance(raw, str) else None), 400)
+        # Keep what the owner typed so they can fix it, but never a file's
+        # contents or a private key pasted by mistake.
+        keep = typed if isinstance(typed, str) and "PRIVATE KEY" not in typed else None
+        return _render_card(request, _card(services, key, error=str(exc), raw=keep), 400)
     return _render_card(request, _card(services, key, saved=True))
 
 

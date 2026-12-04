@@ -11,6 +11,7 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from naruto.prompts import load_prompt
+from naruto.tls import CertificateError, ca_context, describe
 
 
 class SettingError(ValueError):
@@ -30,7 +31,7 @@ class Setting:
     section: str
     label: str
     description: str
-    type: str  # int | float | bool | str | text | json | choice | timezone
+    type: str  # int | float | bool | str | text | json | choice | timezone | certificate
     default: Any
     nullable: bool = False  # None means "not sent / server default"
     min: float | None = None
@@ -91,6 +92,16 @@ class Setting:
                         raise SettingError(
                             "Unknown time zone. Use a name like Asia/Singapore."
                         ) from None
+            case "certificate":
+                if not isinstance(value, str):
+                    raise SettingError("Must be a PEM certificate.")
+                value = value.replace("\r\n", "\n").strip()
+                if value:
+                    try:
+                        ca_context(value)
+                    except CertificateError as exc:
+                        raise SettingError(str(exc)) from None
+                    value += "\n"
             case _:
                 raise SettingError(f"Unsupported setting type {self.type!r}.")
         return value
@@ -109,7 +120,7 @@ class Setting:
         if self.type == "bool":
             return self.validate(raw in ("on", "true", "1", "yes"))
         text = (raw or "").strip() if self.type != "text" else (raw or "")
-        if self.type not in ("str", "text", "timezone") and text == "":
+        if self.type not in ("str", "text", "timezone", "certificate") and text == "":
             return self.validate(None)
         match self.type:
             case "int":
@@ -155,6 +166,11 @@ class Setting:
             return json.dumps(value, ensure_ascii=False)
         if self.type == "float":
             return _fmt(value)
+        if self.type == "certificate":
+            try:
+                return describe(value) if value else "(none)"
+            except CertificateError:
+                return "(unreadable certificate)"
         text = str(value)
         if self.type == "text" and len(text) > 80:
             return text[:77].replace("\n", " ") + "…"
@@ -462,9 +478,18 @@ SETTINGS: tuple[Setting, ...] = (
             "and replies (banter) and plans; background work never looks anything up.",
             "choice", "off", choices=("off", "asked_only", "auto")),
     Setting("research.endpoint", "research", "Endpoint",
-            "Root URL of the research agent's A2A listener, e.g. http://raphael-a2a:9900. "
-            "Empty turns research off.",
+            "Root URL of the research agent's A2A listener, e.g. http://raphael-a2a:9900 on a "
+            "shared container network, or https://<Hermes machine address>:9443 behind a TLS proxy on "
+            "another machine. Empty turns research off.",
             "str", ""),
+    Setting("research.ca_certificate", "research", "CA certificate",
+            "For an https endpoint whose certificate comes from a private certificate authority, "
+            "such as Caddy's tls internal: that CA's root certificate (Caddy: root.crt). Choose "
+            "the file or paste the PEM text. When set, the endpoint's certificate must be signed "
+            "by this CA and no other, and its address must match the endpoint. Empty: the usual "
+            "public certificate authorities. A CA certificate is public; never upload a "
+            "private key.",
+            "certificate", ""),
     Setting("research.expected_profile", "research", "Expected profile",
             "The Hermes profile the endpoint's root must report on /health. Any other profile "
             "and no lookup is sent.",

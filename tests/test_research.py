@@ -2,7 +2,11 @@
 the transport, the research_web tool and the progress message's timer."""
 
 import asyncio
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from pathlib import Path
+import ssl
+import threading
 from types import SimpleNamespace
 
 import httpx
@@ -15,12 +19,15 @@ from naruto.agent.runner import AgentRunner, RunRequest
 from naruto.agent.tools.research import check_public_url, describe, format_findings
 from naruto.db.messages import NewMessage
 from naruto.research import A2AResearchClient, ResearchError, ResearchResult
+from naruto.settings.registry import SettingError
 from naruto.settings.seed import collect_seed
 from naruto.tg.progress import LOOKUP_TEXT, lookup_text
 from naruto.tg.recorder import Recorder
 from naruto.tg.responder import Responder
+from naruto.tls import to_pem
 
 ENDPOINT = "http://raphael-a2a:9900"
+TLS_DIR = Path(__file__).parent / "fixtures" / "tls"
 TOKEN = "s3cret-peer-token"
 FINDINGS = ("Python 3.14.2 is the latest stable release (read on the official page).\n"
             "Sources:\nhttps://www.python.org/downloads/\nhttps://docs.python.org/3/whatsnew/")
@@ -239,6 +246,109 @@ def test_the_research_section_of_config_json_is_seeded(tmp_path):
     assert seed.settings["research.endpoint"] == ENDPOINT
     assert seed.settings["research.timeout_seconds"] == 90
     assert "research.expected_name" not in seed.settings
+
+
+# ------------------------------------------------------------------- tls
+
+class _HermesOverTLS(BaseHTTPRequestHandler):
+    """Just enough of a Hermes listener for one lookup, served over HTTPS."""
+
+    def log_message(self, *args):
+        pass
+
+    def _send(self, status, body):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path == "/.well-known/agent-card.json":
+            return self._send(200, {"name": "Raphael"})
+        body = {"status": "ok", "agent": "Raphael"}
+        if self.headers.get("Authorization") == f"Bearer {TOKEN}":
+            body["served_agents"] = [{"slug": "default", "name": "Raphael",
+                                      "profile": "research"}]
+        self._send(200, body)
+
+    def do_POST(self):
+        rpc = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.rpcs.append(rpc)
+        self._send(200, {"jsonrpc": "2.0", "id": rpc["id"],
+                         "result": {"task": completed(FINDINGS)}})
+
+
+@pytest.fixture
+def https_peer():
+    """A real HTTPS listener on 127.0.0.1 whose certificate is signed by the
+    test CA in tests/fixtures/tls."""
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _HermesOverTLS)
+    server.rpcs = []
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(TLS_DIR / "server.crt", TLS_DIR / "server.key")
+    server.socket = context.wrap_socket(server.socket, server_side=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield server
+    server.shutdown()
+    server.server_close()
+
+
+def tls_client(services, server, ca_file=None):
+    services.settings.set("research.endpoint", f"https://127.0.0.1:{server.server_port}",
+                          actor="test")
+    if ca_file:
+        services.settings.set("research.ca_certificate", (TLS_DIR / ca_file).read_text(),
+                              actor="test")
+    return A2AResearchClient(services.settings, TOKEN)
+
+
+async def test_an_https_endpoint_signed_by_the_uploaded_ca_is_trusted(services, https_peer):
+    result = await tls_client(services, https_peer, "ca.crt").research(
+        "Latest Python?", None, timeout=10)
+    assert result.text == FINDINGS
+    assert len(https_peer.rpcs) == 1
+
+
+@pytest.mark.parametrize("ca_file", ["other_ca.crt", None])
+async def test_a_certificate_the_client_doesnt_trust_gets_no_task(services, https_peer, ca_file):
+    client = tls_client(services, https_peer, ca_file)
+    with pytest.raises(ResearchError) as error:
+        await client.research("Latest Python?", None, timeout=10)
+    assert error.value.reason == "unavailable"
+    assert "certificate wasn't accepted" in error.value.detail
+    assert "CA certificate" in error.value.detail
+    assert https_peer.rpcs == []
+
+
+def test_only_a_ca_certificate_is_accepted(services):
+    ca = (TLS_DIR / "ca.crt").read_text()
+    services.settings.set("research.ca_certificate", "\r\n" + ca.replace("\n", "\r\n"),
+                          actor="test")
+    stored = services.settings["research.ca_certificate"]
+    assert stored == ca and stored.endswith("-----END CERTIFICATE-----\n")
+    setting = services.settings.definition("research.ca_certificate")
+    assert setting.display(stored) == "Naruto Test Root CA, expires 2126-11-10"
+    assert setting.display("") == "(none)"
+    refusals = {
+        (TLS_DIR / "server.crt").read_text(): "not the server's own certificate",
+        (TLS_DIR / "server.key").read_text(): "This is a private key",
+        "hello": "Not a PEM certificate",
+        "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n": "couldn't be read",
+    }
+    for value, message in refusals.items():
+        with pytest.raises(SettingError, match=message):
+            services.settings.set("research.ca_certificate", value, actor="test")
+    services.settings.set("research.ca_certificate", "", actor="test")
+    assert services.settings["research.ca_certificate"] == ""
+
+
+def test_a_binary_certificate_file_is_converted():
+    pem = (TLS_DIR / "ca.crt").read_text()
+    assert to_pem(pem.encode()) == pem
+    assert to_pem(ssl.PEM_cert_to_DER_cert(pem)).split() == pem.split()
 
 
 # ------------------------------------------------------------------ tool

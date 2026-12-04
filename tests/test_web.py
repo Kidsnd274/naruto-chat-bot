@@ -369,6 +369,28 @@ def test_invalid_setting_keeps_input_and_shows_error(admin, services):
     assert plain.status_code == 400
 
 
+def test_a_ca_certificate_can_be_uploaded_as_a_file(admin, services):
+    tls = Path(__file__).parent / "fixtures" / "tls"
+    html = admin.client.get("/settings").text
+    assert 'enctype="multipart/form-data"' in html and 'name="file"' in html
+    response = admin.post("/settings/research.ca_certificate", {"value": ""},
+                          files={"file": ("root.crt", (tls / "ca.crt").read_bytes())},
+                          headers={"HX-Request": "true"})
+    assert response.status_code == 200 and "Saved" in response.text
+    assert "Naruto Test Root CA, expires 2126-11-10" in response.text
+    assert services.settings["research.ca_certificate"] == (tls / "ca.crt").read_text()
+    refused = admin.post("/settings/research.ca_certificate", {"value": ""},
+                         files={"file": ("server.key", (tls / "server.key").read_bytes())},
+                         headers={"HX-Request": "true"})
+    assert refused.status_code == 400 and "This is a private key" in refused.text
+    assert "PRIVATE KEY" not in refused.text  # the key isn't echoed back
+    pasted = admin.post("/settings/research.ca_certificate",
+                        {"value": (tls / "server.key").read_text()},
+                        headers={"HX-Request": "true"})
+    assert pasted.status_code == 400 and "PRIVATE KEY" not in pasted.text
+    assert services.settings["research.ca_certificate"] == (tls / "ca.crt").read_text()
+
+
 def test_checkbox_off_reset_revert_and_history(admin, services):
     admin.post("/settings/media.enabled", {})  # unchecked checkbox sends nothing
     assert services.settings["media.enabled"] is False

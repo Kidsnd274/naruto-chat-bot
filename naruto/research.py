@@ -10,18 +10,23 @@ decides when a lookup may run and what the model sees.
 
 The bearer token comes from HERMES_RESEARCH_TOKEN and is only read here: it
 isn't a setting, so it stays out of settings history, traces, prompts and lab
-exports. Tests and the prompt lab use their own ResearchClient instead.
+exports. An https endpoint with a private certificate is trusted through the
+CA certificate setting (naruto/tls.py), for this connection only. Tests and
+the prompt lab use their own ResearchClient instead.
 """
 
 import asyncio
 from dataclasses import dataclass
 import logging
 import os
+import ssl
 import time
 from typing import Any, Mapping, Protocol
 import uuid
 
 import httpx
+
+from naruto.tls import CertificateError, ca_context
 
 logger = logging.getLogger(__name__)
 
@@ -157,6 +162,7 @@ class A2AResearchClient:
         self._token = token
         self._transport = transport  # tests pass httpx.MockTransport
         self._verified: tuple[tuple[str, str, str], float] | None = None
+        self._tls: tuple[str, ssl.SSLContext] | None = None  # (CA PEM, its context)
 
     def __repr__(self) -> str:  # never the token
         return f"A2AResearchClient(endpoint={self.endpoint!r})"
@@ -177,11 +183,12 @@ class A2AResearchClient:
         if not self.ready():
             raise ResearchError("unavailable", f"no endpoint or {TOKEN_ENV} configured")
         endpoint = self.endpoint
+        verify = self._trust()
         message_id, context_id = uuid.uuid4().hex, uuid.uuid4().hex
         task_id: str | None = None
         try:
             async with asyncio.timeout(timeout):
-                async with httpx.AsyncClient(transport=self._transport,
+                async with httpx.AsyncClient(transport=self._transport, verify=verify,
                                              timeout=httpx.Timeout(timeout + 5, connect=5),
                                              follow_redirects=False) as http:
                     await self._verify(http, endpoint)
@@ -207,6 +214,19 @@ class A2AResearchClient:
             exc.task_id = exc.task_id or task_id
             exc.context_id = exc.context_id or context_id
             raise
+
+    def _trust(self) -> ssl.SSLContext | bool:
+        """The CAs this connection trusts: the uploaded CA certificate, or
+        the usual public ones when there is none."""
+        pem = (self._settings["research.ca_certificate"] or "").strip()
+        if not pem:
+            return True
+        if self._tls is None or self._tls[0] != pem:
+            try:
+                self._tls = (pem, ca_context(pem))
+            except CertificateError as exc:
+                raise ResearchError("unavailable", f"the CA certificate setting: {exc}") from None
+        return self._tls[1]
 
     # ------------------------------------------------------------ identity
 
@@ -256,7 +276,7 @@ class A2AResearchClient:
             async with asyncio.timeout(CHECK_TIMEOUT_SECONDS):
                 response = await http.get(url, headers=self._headers(auth))
         except (httpx.HTTPError, TimeoutError) as exc:
-            raise ResearchError("unavailable", f"{url}: {type(exc).__name__}") from None
+            raise ResearchError("unavailable", f"{url}: {_failure(exc)}") from None
         self._check_status(response)
         return self._json(response)
 
@@ -267,7 +287,7 @@ class A2AResearchClient:
             raise TimeoutError from None
         except httpx.HTTPError as exc:
             self._verified = None  # check who answers before the next lookup
-            raise ResearchError("unavailable", f"{type(exc).__name__}") from None
+            raise ResearchError("unavailable", _failure(exc)) from None
         self._check_status(response, rpc=True)
         body = self._json(response)
         error = body.get("error")
@@ -332,6 +352,18 @@ class A2AResearchClient:
             raise ResearchError("failed", "the answer was empty", task_id=task_id,
                                 context_id=context_id)
         return ResearchResult(text.strip(), task_id=task_id, context_id=context_id)
+
+
+def _failure(exc: Exception) -> str:
+    """A connection failure in a few words; a refused certificate says why."""
+    message = str(exc)
+    marker = "certificate verify failed:"
+    if "CERTIFICATE_VERIFY_FAILED" in message:
+        why = message.split(marker, 1)[1].split("(_ssl", 1)[0].strip() if marker in message else ""
+        return (f"the server's certificate wasn't accepted ({why or 'verify failed'}); check "
+                "Settings → Research → CA certificate and that the endpoint address matches "
+                "the certificate")
+    return type(exc).__name__
 
 
 def from_environment(settings, env: Mapping[str, str] | None = None) -> A2AResearchClient:

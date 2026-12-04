@@ -53,9 +53,10 @@ def is_trigger(message, bot: BotIdentity) -> bool:
 
 
 class Responder:
-    def __init__(self, services: Services, recorder: Recorder):
+    def __init__(self, services: Services, recorder: Recorder, *, clock=None):
         self.services = services
         self.recorder = recorder
+        self.clock = clock  # for progress messages (tests move it by hand)
         self._chat_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 
     async def on_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -89,7 +90,7 @@ class Responder:
                 return
             progress = Progress(
                 self.services, telegram_bot, message.chat_id, message.message_id or None,
-                skill=skill, thread_id=topic_of(message),
+                skill=skill, thread_id=topic_of(message), clock=self.clock,
                 after_seconds=self.services.settings.for_chat(current.chat_id)[
                     "behaviour.progress_after_seconds"])
             working = False
@@ -100,7 +101,8 @@ class Responder:
                                              skill=skill, since=since, note=note,
                                              force_reply=force_reply,
                                              on_skill=progress.skill_changed,
-                                             on_stage=progress.stage)
+                                             on_stage=progress.stage,
+                                             lookup_progress=progress)
                 except Exception:
                     await progress.stop()
                     await self._crashed(current, progress)
@@ -150,7 +152,8 @@ class Responder:
     async def run(self, telegram_bot, chat: Chat, message: Message, trigger: StoredMessage,
                   bot: BotIdentity, *, skill: str = "banter", since: int | None = None,
                   note: str | None = None, force_reply: bool = False,
-                  show_typing: bool = True, on_skill=None, on_stage=None) -> RunOutcome:
+                  show_typing: bool = True, on_skill=None, on_stage=None,
+                  lookup_progress=None) -> RunOutcome:
         """One agent run, without sending the answer. Callers that don't use
         respond() hold chat_lock() around it."""
         images = await self._images(message, trigger) if trigger.id else []
@@ -158,7 +161,7 @@ class Responder:
         request = RunRequest(chat=chat, trigger=trigger, bot=bot, skill=skill, images=images,
                              trigger_message_id=message.message_id or None, since=since,
                              note=note, force_reply=force_reply, on_skill=on_skill,
-                             on_stage=on_stage)
+                             on_stage=on_stage, lookup_progress=lookup_progress)
         if not show_typing:
             return await runner.run(request)
         async with typing(telegram_bot, message.chat_id):
@@ -171,12 +174,17 @@ class Responder:
                       outcome: RunOutcome, *, progress: Progress | None = None) -> list[Message]:
         """Send the run's answer. A progress placeholder is deleted once the
         result is in the chat; a failed run turns it into the error message,
-        which stays (plans/TELEGRAM_PERMISSIONS_AND_CHAT_CLUTTER_PLAN.md §6)."""
+        which stays (plans/TELEGRAM_PERMISSIONS_AND_CHAT_CLUTTER_PLAN.md §6).
+        So does the answer after a research lookup that found nothing: it
+        says what couldn't be checked (plans/HERMES_RESEARCH_PLAN.md)."""
         placeholder = progress is not None and progress.message is not None
-        if placeholder and outcome.fallback and outcome.text:
+        if placeholder and outcome.text and (outcome.fallback or outcome.research_failed):
             shown = await progress.show(outcome.text)
             if shown is not None:
                 self.recorder.record_sent(shown.chat_id, shown)
+                if not outcome.fallback:
+                    self.services.runs.update(outcome.run_id,
+                                              reply_message_ids=[shown.message_id])
                 return [shown]
             # Couldn't edit it: the error comes anew, and the placeholder goes.
         if not outcome.text:

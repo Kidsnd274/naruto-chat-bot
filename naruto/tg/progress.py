@@ -10,11 +10,19 @@ the runner knows about (reading further back, writing the answer). Once the
 answer is sent, the placeholder is deleted; when the run fails, it turns
 into the error message and stays. Reactions on the request also show when
 the responder is working and when the answer has arrived.
+
+A web research lookup (plans/HERMES_RESEARCH_PLAN.md) is acknowledged at
+once, whatever the skill: a new silent reply, or the placeholder already
+there. While it is pending, the same message shows the time since the
+lookup started, every few seconds, measured locally (no extra requests to
+the researcher). A slow edit makes the timer skip ticks rather than queue
+them.
 """
 
 import asyncio
 import contextlib
 import logging
+import math
 
 from telegram import Message
 from telegram.error import TelegramError
@@ -36,13 +44,43 @@ STAGES = {
     "writing": "✍️ Writing it up…",
 }
 STAGE_EDIT_SECONDS = 5.0  # at most one edit this often
+LOOKUP_TEXT = "Let me look that up."
+LOOKUP_TICK_SECONDS = 5
+# The timer's wording from so many seconds on, followed by "(35s)".
+LOOKUP_WORDING = (
+    (90, "Should’ve sent a shadow clone…"),
+    (60, "Good things take time… even instant ramen."),
+    (30, "Still searching… does this count as a training arc?"),
+    (5, "Let me look that up…"),
+)
+
+
+def lookup_text(elapsed: float) -> str:
+    """The progress text ``elapsed`` seconds into a lookup."""
+    seconds = int(elapsed // LOOKUP_TICK_SECONDS) * LOOKUP_TICK_SECONDS
+    for start, words in LOOKUP_WORDING:
+        if seconds >= start:
+            return f"{words} ({seconds}s)"
+    return LOOKUP_TEXT
+
+
+class LoopClock:
+    """The event loop's clock. Tests pass one they move by hand."""
+
+    def time(self) -> float:
+        return asyncio.get_running_loop().time()
+
+    async def sleep(self, seconds: float) -> None:
+        await asyncio.sleep(seconds)
 
 
 class Progress:
     def __init__(self, services: Services, telegram, chat_id: int, reply_to: int | None, *,
-                 skill: str, after_seconds: float, thread_id: int | None = None):
+                 skill: str, after_seconds: float, thread_id: int | None = None,
+                 clock: LoopClock | None = None):
         self.services = services
         self.telegram = telegram
+        self.clock = clock or LoopClock()
         self.chat_id = chat_id
         self.reply_to = reply_to
         self.thread_id = thread_id  # the request's forum topic
@@ -51,7 +89,8 @@ class Progress:
         self._slow = asyncio.Event()  # the current skill gets a placeholder
         self._stage: str | None = None  # the latest stage reported
         self._shown = ""  # the placeholder's text
-        self._shown_at = 0.0  # loop time it was posted or last edited
+        self._shown_at = 0.0  # clock time it was posted or last edited
+        self._lookup_at: float | None = None  # clock time a pending lookup started
         self._stopped = False
         self._editing = False
         self._edits: asyncio.Task | None = None
@@ -88,23 +127,67 @@ class Progress:
         one, with at most one edit every few seconds."""
         if name in STAGES:
             self._stage = name
-            self._show_stage()
+            self._drive_edits()
 
-    def _show_stage(self) -> None:
-        if (not self._stopped and self.message is not None and self._stage
-                and self._edits is None):
-            self._edits = asyncio.create_task(self._edit_stages())
+    def lookup_started(self) -> None:
+        """A research lookup went out: acknowledge it now and keep the time.
+        Posting doesn't hold up the lookup (it runs in its own task)."""
+        if self._stopped:
+            return
+        self._lookup_at = self.clock.time()
+        self._stage = None  # what came before the lookup is over
+        if self.message is not None:
+            self._shown_at = -math.inf  # the acknowledgement doesn't wait for the throttle
+            self._drive_edits()
+            return
+        if self._sending:
+            return  # the placeholder is on its way; once it's there it becomes the acknowledgement
+        task = self._task
+        if task is not None:
+            task.cancel()  # no other placeholder: this is the one
+        self._sending = True  # stop() waits for it, even if the run ends first
+        self._task = asyncio.create_task(self._post(LOOKUP_TEXT))
 
-    async def _edit_stages(self) -> None:
-        loop = asyncio.get_running_loop()
+    async def lookup_finished(self) -> None:
+        """The lookup is over: the timer stops. An edit being sent is
+        finished first, so the next stage or the answer comes after it."""
+        self._lookup_at = None
+        edits = self._edits
+        if edits is not None:
+            if not self._editing:
+                edits.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await edits
+        self._drive_edits()  # a stage reached meanwhile
+
+    def _wanted(self) -> str | None:
+        """What the placeholder should say now (None: leave it)."""
+        if self._lookup_at is not None:
+            return lookup_text(self.clock.time() - self._lookup_at)
+        return STAGES.get(self._stage) if self._stage else None
+
+    def _drive_edits(self) -> None:
+        if (not self._stopped and self.message is not None and self._edits is None
+                and (self._lookup_at is not None or self._wanted() not in (None, self._shown))):
+            self._edits = asyncio.create_task(self._edit_loop())
+
+    async def _edit_loop(self) -> None:
+        """Bring the placeholder to what it should say, at most one edit
+        every STAGE_EDIT_SECONDS; during a lookup, keep the timer going."""
         try:
-            while (not self._stopped and self.message is not None
-                   and STAGES.get(self._stage, self._shown) != self._shown):
-                wait = self._shown_at + STAGE_EDIT_SECONDS - loop.time()
+            while not self._stopped and self.message is not None:
+                text = self._wanted()
+                now = self.clock.time()
+                if text is None or text == self._shown:
+                    if self._lookup_at is None:
+                        return
+                    elapsed = now - self._lookup_at
+                    await self.clock.sleep(LOOKUP_TICK_SECONDS - elapsed % LOOKUP_TICK_SECONDS)
+                    continue
+                wait = self._shown_at + STAGE_EDIT_SECONDS - now
                 if wait > 0:
-                    await asyncio.sleep(wait)
-                    continue  # the stage may have changed meanwhile
-                text = STAGES[self._stage]
+                    await self.clock.sleep(wait)
+                    continue  # the stage or the timer may have moved on meanwhile
                 self._editing = True
                 try:
                     await self.telegram.edit_message_text(
@@ -114,25 +197,32 @@ class Progress:
                     logger.info("Couldn't update the progress message: %s", exc)
                 finally:
                     self._editing = False
-                self._shown, self._shown_at = text, loop.time()
+                # Even when refused: the next edit waits, and a missed tick is skipped.
+                self._shown, self._shown_at = text, now
         finally:
             self._edits = None
 
     async def _post_later(self, after_seconds: float) -> None:
-        await asyncio.sleep(after_seconds)
+        await self.clock.sleep(after_seconds)
         await self._slow.wait()  # a hand-over may still come
+        await self._post(PLACEHOLDERS[self.skill])
+
+    async def _post(self, text: str) -> None:
         self._sending = True
-        text = PLACEHOLDERS[self.skill]
+        started = self.clock.time()
         try:
             sent = await send_text(self.telegram, self.chat_id, text, reply_to=self.reply_to,
                                    thread_id=self.thread_id, silent=True)
             self.message = sent[0] if sent else None
-            self._shown, self._shown_at = text, asyncio.get_running_loop().time()
+            self._shown = text
+            # A lookup that started while this was sent is acknowledged at once.
+            self._shown_at = (-math.inf if self._lookup_at is not None and text != LOOKUP_TEXT
+                              else started)
         except TelegramError as exc:
             logger.info("Couldn't post the progress message: %s", exc)
         finally:
             self._sending = False
-        self._show_stage()  # a stage reached before it was posted
+        self._drive_edits()  # a stage or lookup reached before it was posted
 
     async def stop(self) -> None:
         """The run is over: no placeholder or stage edit from now on. One

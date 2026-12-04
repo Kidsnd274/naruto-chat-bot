@@ -9,6 +9,12 @@
         <pre class="prompt">{{ step.note }}</pre>
       {% elif step.type == "fit" %}
         <strong>Fitted request {{ step.request }} to the input budget</strong> <span class="muted small">— about {{ step.tokens }} of {{ step.budget }} tokens{% if step.dropped %}; {{ step.dropped }} recent messages dropped{% endif %}{% if step.shortened %}; tool results shortened {{ step.shortened }} times{% endif %}</span>
+      {% elif step.type == "research" %}
+        <strong>Research by {{ step.agent }}</strong>
+        {% if step.status != "ok" %}<span class="badge {{ 'pending' if step.status == 'input-required' else 'error' }}">{{ step.status }}</span>{% endif %}
+        <span class="muted small">{{ "%.1f s"|format((step.duration_ms or 0) / 1000) }}{% if step.task_id %} · task <code>{{ step.task_id }}</code>{% endif %}{% if step.context_id %} · context <code>{{ step.context_id }}</code>{% endif %}</span>
+        <p class="small">{{ step.question }}{% if step.url %} · <code>{{ step.url }}</code>{% endif %}</p>
+        {% if step.error %}<p class="error-text small">{{ step.error }}</p>{% endif %}
       {% elif step.type == "model" %}
         <strong>Model request {{ step.request }}</strong>{% if step.purpose is defined %} <span class="small">— {{ step.purpose }}</span>{% endif %}
         <span class="muted small">

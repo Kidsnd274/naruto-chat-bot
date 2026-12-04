@@ -5,11 +5,13 @@ handler. Handlers return text for the model; a ToolError becomes a short
 error the model can react to (for example by fixing its arguments).
 """
 
+import asyncio
 from dataclasses import dataclass, field
 import logging
+import math
 import re
 import time
-from typing import TYPE_CHECKING, Any, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Protocol
 
 from naruto.llm import ToolCall
 
@@ -37,10 +39,28 @@ class RunState:
     actions: list[str] = field(default_factory=list)  # what the run did in the chat
     switch_to_skill: str | None = None  # set by use_skill
     switch_since: int | None = None
+    deadline: float | None = None  # the run's deadline, in event loop time
+    research_calls: int = 0  # research_web lookups sent (one per run)
+    research_failed: bool = False  # a lookup was sent and found nothing
 
     @property
     def model_requests_left(self) -> int:
         return self.max_model_requests - self.model_requests
+
+    def seconds_left(self) -> float:
+        if self.deadline is None:
+            return math.inf
+        return self.deadline - asyncio.get_running_loop().time()
+
+
+class LookupProgress(Protocol):
+    """Shows people that a slow outside lookup is under way (tg.progress)."""
+
+    def lookup_started(self) -> None:
+        """Acknowledge the lookup and start the timer; doesn't wait for Telegram."""
+
+    async def lookup_finished(self) -> None:
+        """Stop the timer, letting an edit in progress finish first."""
 
 
 @dataclass
@@ -56,6 +76,7 @@ class ToolContext:
     window_ids: list[int] = field(default_factory=list)  # the recent messages in the prompt
     # Stores a message the bot sent (Telegram never echoes it back).
     record_sent: Callable[[int, Any], None] | None = None
+    lookup_progress: LookupProgress | None = None
 
     def recorded(self, sent) -> None:
         if self.record_sent is not None and sent is not None:
@@ -71,10 +92,16 @@ class Tool:
     description: str
     parameters: dict
     handler: Handler
+    # Whether a run in this chat gets the tool at all: (services, chat settings) -> bool.
+    offered: Callable[[Any, Any], bool] | None = None
+    # The description for this chat's settings, when it depends on them.
+    describe: Callable[[Any], str] | None = None
 
-    def schema(self) -> dict:
+    def schema(self, settings=None) -> dict:
+        description = (self.describe(settings) if self.describe is not None
+                       and settings is not None else self.description)
         return {"type": "function",
-                "function": {"name": self.name, "description": self.description,
+                "function": {"name": self.name, "description": description,
                              "parameters": self.parameters}}
 
 
@@ -156,8 +183,14 @@ class ToolRegistry:
     def __init__(self, tools: list[Tool]):
         self.tools = {tool.name: tool for tool in tools}
 
-    def schemas(self, names: list[str]) -> list[dict]:
-        return [self.tools[name].schema() for name in names if name in self.tools]
+    def schemas(self, names: list[str], settings=None) -> list[dict]:
+        return [self.tools[name].schema(settings) for name in names if name in self.tools]
+
+    def offered(self, names, services, settings) -> list[str]:
+        """The tools among ``names`` a run in this chat gets."""
+        return [name for name in names
+                if (tool := self.tools.get(name)) is not None
+                and (tool.offered is None or tool.offered(services, settings))]
 
     async def execute(self, call: ToolCall, context: ToolContext, allowed: list[str],
                       max_chars: int) -> tuple[str, bool]:

@@ -19,6 +19,8 @@ from naruto.lab.service import LabService
 from naruto.logs import flush_periodically, set_level, setup_logging
 from naruto.memory.history import LiveArchiver
 from naruto.memory.keeper import MemoryKeeper
+from naruto.research import TOKEN_ENV
+from naruto.research import from_environment as research_client
 from naruto.services import Services
 from naruto.settings.seed import apply_seed_if_needed, collect_seed
 from naruto.tg.bot import TelegramBot
@@ -80,6 +82,10 @@ async def run() -> None:
         services, Path(bootstrap.database_path).resolve().parent / "imports")
     services.imports.recover()
     services.lab = LabService(services, Path(bootstrap.database_path).resolve().parent / "lab")
+    services.research = research_client(services.settings)
+    if services.settings["research.mode"] != "off" and not services.research.ready():
+        logger.warning("Research is on, but Settings → Research has no endpoint or %s isn't "
+                       "set: no lookups until both are.", TOKEN_ENV)
     interrupted_lab = services.lab.recover()
     if interrupted_lab:
         logger.info("%s lab attempts were interrupted by the restart", interrupted_lab)

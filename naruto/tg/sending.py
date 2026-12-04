@@ -1,11 +1,12 @@
 """Sending messages: Markdown with a plain-text fallback, long-message
-splitting, ephemeral replies and the typing indicator."""
+splitting, link previews, ephemeral replies and the typing indicator."""
 
 import asyncio
 from contextlib import asynccontextmanager
 import logging
+import re
 
-from telegram import Message, ReplyParameters
+from telegram import LinkPreviewOptions, Message, ReplyParameters
 from telegram.constants import ChatAction
 from telegram.error import BadRequest, ChatMigrated, TelegramError
 
@@ -34,6 +35,40 @@ def split_message(text: str, limit: int = CHUNK_LIMIT) -> list[str]:
     if text:
         chunks.append(text)
     return chunks
+
+
+_URL = re.compile(r"https?://[^\s<>\[\]]+")
+_TRAILING = ".,;:!?'\"*_`"
+
+
+def first_url(text: str) -> str | None:
+    """The first web link in ``text``, without the punctuation or Markdown
+    around it: [title](https://a.b/c) gives https://a.b/c, and a link with
+    balanced parentheses, such as a Wikipedia page, keeps them."""
+    match = _URL.search(text)
+    if match is None:
+        return None
+    url = match.group(0)
+    while True:
+        stripped = url.rstrip(_TRAILING)
+        if stripped.endswith(")") and stripped.count("(") < stripped.count(")"):
+            stripped = stripped[:-1]
+        if stripped == url:
+            return url or None
+        url = stripped
+
+
+def link_preview(mode: str | None, text: str) -> LinkPreviewOptions | None:
+    """Link preview options for a message (Settings → Behaviour → Link
+    previews). Telegram only shrinks a preview whose URL is named, so small
+    names the first link, the one Telegram would preview anyway."""
+    if mode == "off":
+        return LinkPreviewOptions(is_disabled=True)
+    if mode == "small":
+        url = first_url(text)
+        if url:
+            return LinkPreviewOptions(url=url, prefer_small_media=True)
+    return None
 
 
 def topic_of(message) -> int | None:
@@ -67,10 +102,12 @@ async def send_text(
     thread_id: int | None = None,
     silent: bool = False,
     on_migrated=None,
+    preview: str | None = None,
 ) -> list[Message]:
     """Send ``text`` (split if long). Only the first chunk is a threaded
     reply; every chunk goes to the forum topic ``thread_id``. ``silent``
-    sends without a notification. If the group was upgraded to a supergroup,
+    sends without a notification. ``preview`` is the Link previews setting
+    (None: Telegram's default). If the group was upgraded to a supergroup,
     ``on_migrated(old, new)`` is called and the send is retried once on the
     new ID."""
     options: dict = {}
@@ -81,27 +118,38 @@ async def send_text(
     sent = []
     for index, chunk in enumerate(split_message(text)):
         target_reply = reply_to if index == 0 else None
+        chunk_options = dict(options)
+        preview_options = link_preview(preview, chunk)
+        if preview_options is not None:
+            chunk_options["link_preview_options"] = preview_options
         try:
-            sent.append(await _send_one(bot, chat_id, chunk, target_reply, **options))
+            sent.append(await _send_one(bot, chat_id, chunk, target_reply, **chunk_options))
         except ChatMigrated as exc:
             if on_migrated is not None:
                 on_migrated(chat_id, exc.new_chat_id)
             chat_id = exc.new_chat_id
-            sent.append(await _send_one(bot, chat_id, chunk, None, **options))
+            sent.append(await _send_one(bot, chat_id, chunk, None, **chunk_options))
     return sent
 
 
-async def edit_text(bot, chat_id: int, message_id: int, text: str):
+async def edit_text(bot, chat_id: int, message_id: int, text: str, *,
+                    preview: str | None = None):
     """Replace a message's text (Markdown, with the plain-text fallback).
-    Returns the edited Message (or True when Telegram doesn't send it)."""
+    ``preview`` is the Link previews setting. Returns the edited Message (or
+    True when Telegram doesn't send it)."""
+    options: dict = {}
+    preview_options = link_preview(preview, text)
+    if preview_options is not None:
+        options["link_preview_options"] = preview_options
     try:
         return await bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text,
-                                           parse_mode="Markdown")
+                                           parse_mode="Markdown", **options)
     except BadRequest as exc:
         if "not modified" in str(exc).lower():
             return True
         logger.warning("Markdown edit failed (%s); editing as plain text.", exc.message)
-        return await bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text)
+        return await bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text,
+                                           **options)
 
 
 async def send_ephemeral(

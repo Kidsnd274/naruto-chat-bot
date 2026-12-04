@@ -149,7 +149,8 @@ class FakeBot:
         self.sent.append({"chat_id": chat_id, "text": text, "parse_mode": parse_mode,
                           "reply_parameters": reply_parameters, "reply_markup": reply_markup,
                           "api_kwargs": api_kwargs, "message_thread_id": message_thread_id,
-                          "disable_notification": disable_notification})
+                          "disable_notification": disable_notification,
+                          "link_preview_options": kwargs.get("link_preview_options")})
         self._next_id += 1
         chat = group(chat_id) if chat_id < 0 else Chat(chat_id, "private")
         return Message(message_id=self._next_id, date=at(60), chat=chat,

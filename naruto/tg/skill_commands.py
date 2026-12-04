@@ -246,6 +246,7 @@ class SkillCommands:
     async def _deliver_privately(self, telegram, chat: Chat, message, user, text: str) -> None:
         """Ephemeral in the group; else a DM; else a normal reply in the group."""
         reply_to = ephemeral_message_id(message)
+        preview = self.services.settings.for_chat(chat.chat_id)["behaviour.link_preview"]
         try:
             for index, chunk in enumerate(split_message(text)):
                 await send_ephemeral(telegram, chat.chat_id, user.id, chunk,
@@ -254,9 +255,10 @@ class SkillCommands:
         except TelegramError as exc:
             logger.info("Ephemeral catch-up failed (%s); trying a DM.", exc)
         try:
-            await send_text(telegram, user.id, f"Catch-up for {chat.display_title}:\n\n{text}")
+            await send_text(telegram, user.id, f"Catch-up for {chat.display_title}:\n\n{text}",
+                            preview=preview)
             return
         except TelegramError as exc:
             logger.info("Catch-up DM failed (%s); answering in the group.", exc)
         await send_text(telegram, chat.chat_id, text, thread_id=topic_of(message),
-                        on_migrated=self.services.chats.migrate)
+                        on_migrated=self.services.chats.migrate, preview=preview)

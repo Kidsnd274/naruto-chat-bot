@@ -48,9 +48,13 @@ LOOKUP_TEXT = "🔎 Let me look that up."
 LOOKUP_TICK_SECONDS = 5
 LOOKUP_DEFAULTS = {
     "0": LOOKUP_TEXT,
+    "15": "📚 Looking into it. This one gets homework credit.",
     "30": "🔍 Still on the case. My patience is getting a workout.",
-    "60": "🍜 Still waiting. I could’ve put the kettle on.",
+    "45": "🍵 Still waiting. Anyone else put the kettle on?",
+    "60": "🍜 This lookup is taking its sweet ramen time.",
+    "75": "🐢 The waiting part is more of a stroll.",
     "90": "🥷 Counting this as patience training.",
+    "105": "⏳ Still here. I think the hourglass and I are friends now.",
 }
 LONG_LOOKUP_TEXT = "🔎 Still waiting for the research to come back."
 
@@ -61,7 +65,7 @@ def lookup_text(elapsed: float, lines: dict[str, str] | None = None) -> str:
     if seconds >= 120:
         words = LONG_LOOKUP_TEXT
     else:
-        slot = str(seconds // 30 * 30)
+        slot = str(seconds // 15 * 15)
         words = (lines or {}).get(slot, LOOKUP_DEFAULTS[slot])
     return f"{words}\n{seconds}s elapsed" if seconds else words
 

@@ -495,7 +495,8 @@ async def test_the_description_follows_the_mode(services, scripted, mode, phrase
     parameters = tool["function"]["parameters"]
     assert set(parameters["properties"]) == {"question", "url", "status_lines"}
     assert parameters["required"] == ["question"]
-    assert set(parameters["properties"]["status_lines"]["properties"]) == {"0", "30", "60", "90"}
+    assert set(parameters["properties"]["status_lines"]["properties"]) == {
+        "0", "15", "30", "45", "60", "75", "90", "105"}
 
 
 async def test_the_plan_skill_has_it_and_summaries_dont(services, scripted):
@@ -676,7 +677,7 @@ async def mention(wired, bot, services, text="@naruto_bot look up the latest pyt
 def test_the_timer_wording():
     assert lookup_text(0) == lookup_text(4.9) == LOOKUP_TEXT == "🔎 Let me look that up."
     assert lookup_text(5) == f"{LOOKUP_TEXT}\n5s elapsed"
-    assert lookup_text(29.9) == f"{LOOKUP_TEXT}\n25s elapsed"
+    assert lookup_text(14.9) == f"{LOOKUP_TEXT}\n10s elapsed"
     assert lookup_text(30).endswith("\n30s elapsed")
     assert lookup_text(118).endswith("\n115s elapsed")
     assert lookup_text(120) == "🔎 Still waiting for the research to come back.\n120s elapsed"
@@ -707,8 +708,8 @@ async def test_a_slow_lookup_shows_a_timer_on_the_same_message(services, wired, 
     configure(services)
     gate = asyncio.Event()
     services.research = ScriptedResearch(gate=gate)
-    lines = {"0": "👨‍🍳 Looking up *Python* now.", "30": "🥷 Still on the case.",
-             "60": "🍜 Still waiting for that noodle timer.", "90": "🕰️ Patience training again."}
+    lines = {str(seconds): f"🥷 Waiting at slot {seconds}." for seconds in range(15, 120, 15)}
+    lines["0"] = "👨‍🍳 Looking up *Python* now."
     question, url = "What is the latest Python?", "https://www.python.org/"
     call = tool_call("research_web", {"question": question, "url": url, "status_lines": lines})
     services.llm = ScriptedLLM([call], "Found it! https://www.python.org/downloads/")
@@ -719,7 +720,7 @@ async def test_a_slow_lookup_shows_a_timer_on_the_same_message(services, wired, 
     await clock.advance(125)
     assert len(bot.edits) == 25
     for elapsed, edit in zip(range(5, 126, 5), bot.edits, strict=True):
-        expected = (lines[str(elapsed // 30 * 30)] if elapsed < 120
+        expected = (lines[str(elapsed // 15 * 15)] if elapsed < 120
                     else "🔎 Still waiting for the research to come back.")
         assert edit["text"] == f"{expected}\n{elapsed}s elapsed"
         entity, = edit["entities"]

@@ -51,9 +51,9 @@ _WHEN = {
 }
 
 
-STATUS_SLOTS = ("0", "30", "60", "90")
+STATUS_SLOTS = tuple(str(seconds) for seconds in range(0, 120, 15))
 _STATUS_PROMPT = (
-    "Write four short, standalone, lighthearted and amusing status lines in your voice, one "
+    "Write eight short, standalone, lighthearted and amusing status lines in your voice, one "
     "per elapsed-second key. Each is about searching, working on the request or waiting. "
     "At 0, explicitly say you are looking it up, searching or checking. Vary the jokes. "
     "Use a detail from the question when it fits. For serious topics be gentle. Use exactly "

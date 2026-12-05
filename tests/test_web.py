@@ -740,6 +740,18 @@ def test_run_detail_shows_steps_and_tools(admin, chat, services):
     assert '"query": "grill"' in detail and "look it up" in detail
 
 
+def test_run_detail_shows_successful_research(admin, chat, services):
+    run_id = services.runs.start(chat_id=CHAT, skill="banter")
+    services.runs.update(run_id, status="ok", steps=[
+        {"type": "research", "agent": "Raphael", "question": "Which colour won?",
+         "url": None, "status": "ok", "task_id": "task-1", "context_id": "ctx-1",
+         "duration_ms": 2000},
+    ])
+    response = admin.client.get(f"/runs/{run_id}")
+    assert response.status_code == 200
+    assert "Research by Raphael" in response.text and "Which colour won?" in response.text
+
+
 def test_board_edit_publish_and_clear(admin, chat, services):
     from fakes import FakeBot
     services.chats.set_status(CHAT, "enabled")

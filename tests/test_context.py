@@ -60,7 +60,7 @@ def test_layout_system_context_then_current_request(services, builder, chat):
 
     assert context["content"].startswith("## Chat\nGroup: BBQ crew (group)\n\n## Members\n")
     assert "- Alice (@alice)" in context["content"]
-    assert "- Bob (no @username), also called Big B" in context["content"]
+    assert "- Bob (no @username), aliases for recognition: Big B" in context["content"]
     assert "## Recent messages\n— Thu 28 May 2026 —\n" in context["content"]
     assert "[1] Bob (20:26): when's the bbq?" in context["content"]
     assert "[2] Naruto (you) (20:27): Saturday!" in context["content"]
@@ -93,7 +93,7 @@ def test_prefix_stays_the_same_as_time_passes_and_people_talk(services, builder,
     assert "Now: Thu 28 May 2026, 21:33" in later.messages[2]["content"]
     assert "Bring the grill" in later.messages[2]["content"]
     members = later.messages[1]["content"].split("## Members\n")[1].split("\n\n")[0]
-    assert members.splitlines() == ["- Alice (@alice)", "- Bob (no @username), also called Big B"]
+    assert members.splitlines() == ["- Alice (@alice)", "- Bob (no @username), aliases for recognition: Big B"]
 
 
 def test_one_chat_can_have_its_own_persona(services, builder, chat):
@@ -270,4 +270,4 @@ def test_one_name_per_person_across_import_and_live(services, builder, chat):
     services.people.set_name(services.people.person_id_for(8), "Robert")
     context = build(builder, services, chat, trigger).messages[1]["content"]
     assert "Robert (20:26): old news" in context and "Robert (20:26): fresh news" in context
-    assert "- Robert (no @username), also called Big B" in context
+    assert "- Robert (no @username), aliases for recognition: Big B" in context

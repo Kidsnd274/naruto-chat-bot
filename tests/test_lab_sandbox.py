@@ -190,7 +190,7 @@ async def test_the_prompt_is_built_by_the_production_builder_on_the_scenario_clo
     assert "My flight lands at 7:40am" not in context
     assert "It replies to this earlier message" in current and "7:40am" in current
     assert "@naruto_bot" not in current
-    assert "- Wei (@weiwei), also called Always Late" in context
+    assert "- Wei (@weiwei), aliases for recognition: Always Late" in context
     assert "Now: Fri 29 May 2026, 04:30 (UTC+08:00)" in current  # a minute after the chat
     assert llm.calls[0]["info"].task == "reply"  # LabLLM turns this into task lab
 

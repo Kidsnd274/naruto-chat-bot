@@ -248,7 +248,7 @@ class ContextBuilder:
         if member.is_bot:
             line += " (bot)"
         if member.aliases:
-            line += f", also called {', '.join(member.aliases)}"
+            line += f", aliases for recognition: {', '.join(member.aliases)}"
         return line
 
     def _name(self, message: StoredMessage, bot: BotIdentity) -> str:

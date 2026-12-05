@@ -7,7 +7,7 @@
 <div class="grid two">
   <section class="card">
     <h2>Name</h2>
-    <p class="muted small">Used in every chat, in prompts and here. Leave empty to show their Telegram name.</p>
+    <p class="muted small">The name Naruto should use when talking to or about this person in any chat. It also labels their messages when Naruto reads the conversation. Leave blank to use their Telegram name, or their imported name if no Telegram name is available.</p>
     <form method="post" action="/people/{{ person.id }}/name" class="filters">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <input name="name" value="{{ person.name or '' }}" placeholder="{{ person.accounts[0].label if person.accounts else '' }}" maxlength="100">
@@ -27,7 +27,7 @@
     {% endif %}
 
     <h2>Aliases</h2>
-    <p class="muted small">Nicknames the bot knows them by, in every chat.</p>
+    <p class="muted small">Other names people use for them in chat. These help Naruto recognize who someone means and find the right person in a lookup. Naruto should use the name above in replies.</p>
     <div class="alias-row">
       {% for alias in person.aliases %}
         <form method="post" action="/people/{{ person.id }}/aliases/delete" class="chip">

@@ -36,7 +36,7 @@ def user_ids_of(ctx: ToolContext, member: Member) -> list[int]:
     return [a.user_id for a in person.accounts] if person else [member.user_id]
 
 
-def parse_day(ctx: ToolContext, value: str, *, name: str = "date") -> int:
+def parse_day(ctx: ToolContext, value: str, *, name: str = "date", through: bool = False) -> int:
     """YYYY-MM-DD (or "today" / "yesterday") -> local midnight as Unix time."""
     tz = ctx.services.timezone()
     text = (value or "").strip().lower()
@@ -50,6 +50,8 @@ def parse_day(ctx: ToolContext, value: str, *, name: str = "date") -> int:
             day = date.fromisoformat(text[:10])
         except ValueError:
             raise ToolError(f"{name} must look like 2026-09-30 (or 'today').") from None
+    if through:
+        day += timedelta(days=1)  # exclusive boundary after the last included local day
     return int(datetime.combine(day, dtime.min, tz).timestamp())
 
 

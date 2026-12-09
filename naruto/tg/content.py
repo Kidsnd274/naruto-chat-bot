@@ -150,13 +150,22 @@ def _timestamp(value) -> int | None:
     return int(value.timestamp()) if hasattr(value, "timestamp") else int(value)
 
 
+def text_and_entities(message) -> tuple[str, list[dict]]:
+    if text := getattr(message, "text", None):
+        entities = getattr(message, "entities", None)
+    else:
+        text = getattr(message, "caption", None) or ""
+        entities = getattr(message, "caption_entities", None)
+    return text, [entity.to_dict() for entity in entities or ()]
+
+
 def to_new_message(message, *, chat_id: int, bot_id: int | None) -> NewMessage:
     """Build a live record. ``chat_id`` is the logical chat (after alias
     resolution); the origin is the chat the message was actually sent in."""
     sender = sender_of(message)
     media = media_of(message)
     reply = getattr(message, "reply_to_message", None)
-    text = getattr(message, "text", None) or getattr(message, "caption", None) or ""
+    text, entities = text_and_entities(message)
     return NewMessage(
         chat_id=chat_id,
         origin_chat_id=message.chat_id,
@@ -167,9 +176,11 @@ def to_new_message(message, *, chat_id: int, bot_id: int | None) -> NewMessage:
         sender_username=sender.username,
         from_bot=bot_id is not None and sender.id == bot_id,
         thread_id=getattr(message, "message_thread_id", None),
+        is_topic_message=bool(getattr(message, "is_topic_message", False)),
         date=_timestamp(getattr(message, "date", None)) or 0,
         edit_date=_timestamp(getattr(message, "edit_date", None)),
         text=text,
+        text_entities=entities,
         media_kind=media.kind if media else None,
         media_file_id=media.file_id if media else None,
         media_file_unique_id=media.file_unique_id if media else None,

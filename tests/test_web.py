@@ -840,12 +840,19 @@ def test_run_detail_shows_steps_and_tools(admin, chat, services):
         {"type": "model", "request": 2, "latency_ms": 500, "finish_reason": "stop",
          "text": "Found it.", "tool_calls": []},
     ])
+    services.runs.record_delivery(run_id, {
+        "type": "delivery", "status": "partial", "uncertain": True, "selected_row_id": 3,
+        "requested_mode": "reply", "actual_mode": "reply", "target_message_id": 210,
+        "delivered_ids": [901], "reason": "quote_rejected",
+    })
     listing = admin.client.get("/runs").text
     assert "search_chat" in listing and "(2 req.)" in listing
     detail = admin.client.get(f"/runs/{run_id}").text
     assert "Model request 1" in detail and "Model request 2" in detail
     assert "Tool <code>search_chat</code>" in detail and "bring the grill" in detail
     assert '"query": "grill"' in detail and "look it up" in detail
+    assert "Original-message delivery" in detail and "partial, remainder uncertain" in detail
+    assert "Source row 3" in detail and "Telegram target 210" in detail and "Sent 901" in detail
 
 
 def test_run_detail_shows_successful_research(admin, chat, services):

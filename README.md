@@ -87,6 +87,7 @@ Where the group allows reactions, Naruto marks your message with 👀 when it st
 What it can do when asked, besides chatting:
 
 - **Look things up** further back than the recent messages it sees, including imported history ("what time did Mei say her flight lands?").
+- **Go to the original.** Ask Naruto to find the original message, quote a specific passage, post a reply to it, or give you its link. Live messages can be opened from a Telegram reply or, where supported, a message link. Imported messages can be attributed by author and date.
 - **Remember older times** from history summaries, dated summaries of past months or weeks ("what were we planning in summer 2021?"), and by searching the stored messages. It says when an answer comes from a summary rather than the messages themselves.
 - **The board:** one pinned message per group, edited in place ("put the BBQ on the board", "the pit is booked"). Its first line is a short title of what's planned (also the pin text); then 🗓 Plans, each with its details and whether it's confirmed, and ❓ Open questions. A question can be for someone: the board mentions them and the bot sends them a short message, since edits notify nobody. It is sent as a Telegram rich message, or as a plain formatted message if rich messages are refused (Settings → Board). Some Telegram apps show a rich message's pin as blank.
 - **Plans** live on the board only. The group settles plans among themselves, and the bot keeps track: "/plan" or "put the plan on the board" records the plan with its details as ⏳ until the group says it's settled, then ✅, updating the same entry rather than adding another. Plan cards with Confirm / Change buttons are gone; pressing a button on an old card just says "Plans are kept on the board now" and removes its buttons.
@@ -107,7 +108,7 @@ Commands (each goes straight to a focused skill):
 | `/questions` | List the open questions and keep them on the board. |
 | `/board` | Show the board again (a new pinned message). |
 | `/remember <fact>` | Save a memory note (or reply to a message with `/remember`). |
-| `/remind <when> <what>` | Set a reminder. |
+| `/remind <request>` | Set, move, revise or cancel a reminder. |
 
 **Web admin** (`http://127.0.0.1:8765/`):
 
@@ -124,6 +125,8 @@ Commands (each goes straight to a focused skill):
 | Queue | Every model request running and waiting (replies first, then background work such as digests and history summaries), the capacity limits, pausing background work, cancelling a waiting request, and a history of recent requests with waiting and model time. |
 | Settings | Every setting with validation, history, revert and reset. Changes apply immediately. Some (persona, digest frequency, automatic notes, board, images, recent window, progress message) can also be set for one chat on that chat's **Settings for this chat** page. |
 | Logs | Application logs with level, chat and logger filters, and a live tail |
+
+Customized prompts keep their saved wording. To adopt the original-message and reminder guidance, merge the relevant wording into your custom rules, Banter and Reminders instructions in Settings, or use **Reset** on those settings to adopt the shipped defaults. [Rules](naruto/prompts/rules.md) · [Banter](naruto/prompts/banter.md) · [Reminders](naruto/prompts/remind.md)
 
 ### Importing older history
 

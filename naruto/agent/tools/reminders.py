@@ -106,7 +106,11 @@ async def cancel_reminder(ctx: ToolContext, args: dict) -> str:
 TOOLS = [
     Tool(
         "set_reminder",
-        "Schedule a reminder message in this group at a given time.",
+        "Schedule a reminder in this group. To move or revise one, identify one pending "
+        "reminder from the current context (up to ten are shown) and keep its unchanged fields. "
+        "Create the replacement first. Read the result before calling cancel_reminder on a "
+        "later turn. If creation fails, leave the old reminder scheduled. Before retrying, "
+        "check pending entries for an existing replacement. Ask if the intended ID is unclear.",
         params({
             "when": {"type": "string",
                      "description": "YYYY-MM-DD HH:MM in the group's time zone, or 'in 30 "
@@ -119,8 +123,12 @@ TOOLS = [
     ),
     Tool(
         "cancel_reminder",
-        "Cancel a pending reminder (they are listed under Board, plans and reminders).",
-        params({"reminder_id": {"type": "integer"}}, ("reminder_id",)),
+        "Cancel one pending reminder by its ID under Board, plans and reminders. For a "
+        "replacement, call this only after a successful set_reminder result. Either reminder "
+        "may become due during the change. If cancellation fails, report what was created "
+        "and the old reminder's last known state.",
+        params({"reminder_id": {"type": "integer", "description": "The pending reminder's ID."}},
+               ("reminder_id",)),
         cancel_reminder,
     ),
 ]

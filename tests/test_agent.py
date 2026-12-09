@@ -34,7 +34,9 @@ from naruto.tg.board import RULE, BoardPublisher, Updated, render_html, render_m
 from naruto.tg.plans import OLD_CARD_ANSWER, on_old_card_button
 from naruto.tg.polls import PollTracker
 from naruto.tg.recorder import Recorder
+from naruto.tg.references import TARGET_FAILURE_TEXT
 from naruto.tg.responder import Responder
+from naruto.tg.skill_commands import SkillCommands
 
 
 @pytest.fixture
@@ -222,7 +224,8 @@ async def test_search_then_answer_is_traced(services, wired, bot, chat):
 async def test_every_request_fits_the_input_budget(services, wired, bot, chat):
     from naruto.agent.text import estimate_request_tokens
 
-    services.settings.set("context.input_token_budget", 4000, actor="t")
+    budget = 4600  # leaves room for the reference schema and reminder instructions
+    services.settings.set("context.input_token_budget", budget, actor="t")
     services.settings.set("agent.tool_result_chars", 20000, actor="t")
     services.settings.set("agent.search_results", 40, actor="t")
     for i in range(40):
@@ -237,10 +240,10 @@ async def test_every_request_fits_the_input_budget(services, wired, bot, chat):
     assert bot.sent[-1]["text"] == "Lots of charcoal."
     sizes = [estimate_request_tokens(call["messages"], call["tools"], 2048)
              for call in services.llm.calls]
-    assert len(sizes) == 3 and max(sizes) <= 4000
+    assert len(sizes) == 3 and max(sizes) <= budget
     run = services.runs.recent()[0][0]
     fits = [s for s in run.steps if s["type"] == "fit"]
-    assert fits and fits[-1]["tokens"] <= 4000
+    assert fits and fits[-1]["tokens"] <= budget
     assert fits[-1]["dropped"] > 0 or fits[-1]["shortened"] > 0
     # The current request and the tool calls with their results are all still there.
     last = services.llm.calls[-1]["messages"]
@@ -464,6 +467,152 @@ async def run_tools(services, bot, chat, *calls, trigger_text="@naruto_bot go", 
     outcome = await runner.run(RunRequest(chat=chat, trigger=trigger, bot=services.status.bot,
                                           skill=skill))
     return outcome, tool_results(llm, 1)
+
+
+@pytest.mark.parametrize("fitted", [False, True])
+async def test_reference_exposes_only_complete_history_headers(services, bot, chat, monkeypatch, fitted):
+    for key in ("context.recent_window", "context.window_step"):
+        services.settings.set(key, 1, actor="test")
+    services.settings.set("context.max_message_chars", 5000, actor="test")
+    services.settings.set("agent.tool_result_chars", 9000 if fitted else 220, actor="test")
+    services.settings.set("context.input_token_budget", 4600, actor="test")
+    echo = store(services, 30, "Never in a tool result header")
+    body = store(services, 31, "Also invisible")
+    note = store(services, 32, "Also invisible")
+    first = store(services, 33, f"needle {echo.id} body includes [{body.id}] " + "x" * 3900)
+    cut = store(services, 34, f"needle {echo.id} beyond the cut", offset=1)
+    store(services, 35, "The only recent message", offset=2)
+    trigger = store(services, 36, "@naruto_bot find the original", offset=3)
+    if fitted:
+        monkeypatch.setattr("naruto.agent.runner.SHORTENED_NOTE", f"\n…[shortened] [{note.id}]")
+    guesses = [echo, body, cut, note] if fitted else [echo, body, cut]
+    llm = ScriptedLLM(
+        [tool_call("search_chat", {"query": f"needle [{echo.id}]"})],
+        [tool_call("reference_message", {"message_id": row.id}, f"select-{row.id}")
+         for row in [*guesses, first]],
+        "Found it.",
+    )
+    runner = AgentRunner(services, bot, llm=llm)
+    outcome = await runner.run(RunRequest(chat, trigger, services.status.bot))
+    search, = tool_results(llm, 1)
+    assert f"[{echo.id}]" in search and f"[{body.id}]" in search
+    assert f"\n[{first.id}]" in search and f"\n[{cut.id}]" not in search
+    if fitted:
+        assert f"[shortened] [{note.id}]" in search
+    assert outcome.reference is not None and outcome.reference.source.id == first.id
+    run = services.runs.get(outcome.run_id)
+    assert [step["error"] for step in run.tool_steps] == [False, *([True] * len(guesses)), False]
+
+
+async def test_reference_current_reply_outside_window_and_successful_replacement(services, wired, bot, chat):
+    for key in ("context.recent_window", "context.window_step"):
+        services.settings.set(key, 1, actor="test")
+    old = message(180, "Original", offset=-20)
+    await say(wired, bot, old)
+    await say(wired, bot, message(181, "The newer post", offset=-10))
+    original = services.messages.get_live(GROUP_ID, 180)
+    recent = services.messages.get_live(GROUP_ID, 181)
+    services.llm = ScriptedLLM(
+        [tool_call("reference_message", {"message_id": recent.id})],
+        [tool_call("reference_message", {"message_id": original.id})],
+        "[REPLY] Found it.",
+    )
+    await say(wired, bot, message(182, "@naruto_bot reply to the original", reply_to=old))
+    assert len(bot.sent) == 1
+    assert bot.sent[0]["reply_parameters"].message_id == 180
+    assert bot.sent[0]["reply_parameters"].allow_sending_without_reply is False
+
+
+@pytest.mark.parametrize("replacement", ["missing", "malformed", "long_quote", "link_quote", "repeated"])
+async def test_failed_reselection_never_reuses_old_target(services, wired, bot, chat, replacement):
+    source = store(services, 180, "Repeat Repeat")
+    args = {
+        "missing": {"message_id": 1000},
+        "malformed": "{bad json",
+        "long_quote": {"message_id": source.id, "quote": "x" * 1025},
+        "link_quote": {"message_id": source.id, "mode": "link", "quote": "Repeat"},
+        "repeated": {"message_id": source.id, "quote": "Repeat"},
+    }[replacement]
+    services.llm = ScriptedLLM(
+        [tool_call("reference_message", {"message_id": source.id, "require_target": True})],
+        [tool_call("reference_message", args)],
+        "[REPLY] Only post this as a reply.",
+    )
+    await say(wired, bot, message(182, "@naruto_bot post text as a reply", offset=1))
+    assert [(s["text"], s["reply_parameters"]) for s in bot.sent] == [(TARGET_FAILURE_TEXT, None)]
+    run = services.runs.recent()[0][0]
+    assert [s["error"] for s in run.tool_steps] == [False, True]
+    assert run.steps[-1]["actual_mode"] == "failure_notice"
+    assert run.steps[-1]["selected_row_id"] is None
+
+
+async def test_reference_rejects_foreign_unknown_and_deleted_rows(services, bot, chat):
+    foreign = services.messages.insert_live(NewMessage(-22, -22, "live", 180, "Alice", fakes.T0))
+    deleted = store(services, 181, "Deleted")
+    services.messages.mark_deleted(deleted.id)
+    outcome, results = await run_tools(services, bot, chat, *(
+        tool_call("reference_message", {"message_id": row_id}, str(row_id))
+        for row_id in (foreign.id, deleted.id, 999)
+    ))
+    assert outcome.reference is None
+    assert results == [f"Error: There is no message {row_id} in this chat."
+                       for row_id in (foreign.id, deleted.id, 999)]
+
+
+@pytest.mark.parametrize("ending", ["suppressed", "failed", "handoff", "last_request"])
+async def test_reference_does_not_post_by_itself(services, bot, chat, ending):
+    source = store(services, 180, "Original")
+    trigger = store(services, 182, "@naruto_bot find it", offset=1)
+    select = [tool_call("reference_message", {"message_id": source.id})]
+    scripts = {
+        "suppressed": [select, "[NO REPLY]"],
+        "failed": [select, LLMError("offline")],
+        "handoff": [select, [tool_call("use_skill", {"skill": "summarize"})], "Summary."],
+        "last_request": [select],
+    }
+    if ending == "last_request":
+        services.settings.set("agent.max_model_requests", 1, actor="test")
+    llm = ScriptedLLM(*scripts[ending])
+    runner = AgentRunner(services, bot, llm=llm)
+    outcome = await runner.run(RunRequest(chat, trigger, services.status.bot))
+    assert outcome.reference is None and not outcome.actions and not bot.sent
+    if ending == "last_request":
+        assert not services.runs.get(outcome.run_id).tool_steps and outcome.text == STUCK_TEXT
+    if ending == "handoff":
+        assert "reference_message" not in llm.tool_names(2)
+        assert "## Your task" in llm.calls[2]["messages"][0]["content"]
+
+
+async def test_reference_exposure_and_selection_are_isolated_across_runs(services, bot, chat):
+    for key in ("context.recent_window", "context.window_step"):
+        services.settings.set(key, 1, actor="test")
+    source = store(services, 180, "Original", offset=1)
+    trigger_a = store(services, 181, "@naruto_bot find it", offset=2)
+    store(services, 182, "More recent", offset=3)
+    trigger_b = store(services, 183, "@naruto_bot find it", offset=4)
+    select = [tool_call("reference_message", {"message_id": source.id})]
+    first_selected = asyncio.Event()
+    other_finished = asyncio.Event()
+
+    class FirstLLM(ScriptedLLM):
+        async def chat(self, messages, **kwargs):
+            result = await super().chat(messages, **kwargs)
+            if len(self.calls) == 2:
+                first_selected.set()
+                await other_finished.wait()
+            return result
+
+    first = AgentRunner(services, bot, llm=FirstLLM(select, "First answer"))
+    second = AgentRunner(services, bot, llm=ScriptedLLM(select, "Second answer"))
+    running = asyncio.create_task(first.run(RunRequest(chat, trigger_a, services.status.bot)))
+    try:
+        await asyncio.wait_for(first_selected.wait(), timeout=1)
+        outcome_b = await second.run(RunRequest(chat, trigger_b, services.status.bot))
+    finally:
+        other_finished.set()
+    outcome_a = await running
+    assert outcome_a.reference.source.id == source.id
+    assert outcome_b.reference is None
 
 
 async def test_search_by_person_and_date(services, bot, chat):
@@ -941,6 +1090,59 @@ async def test_no_second_try_when_the_tool_was_called(services, wired, bot, chat
     await say(wired, bot, message(6, "@naruto_bot remind me to dance in 2 minutes"))
     assert len(services.llm.calls) == 2
     assert bot.sent[-1]["text"] == "Reminder set for 2 minutes from now!"
+
+
+@pytest.mark.parametrize("command", [False, True])
+@pytest.mark.parametrize("result", ["replaced", "create_failed", "old_already_sent"])
+async def test_reminder_replacement_uses_separate_tool_turns(services, wired, bot, chat, command, result):
+    old = services.reminders.create(GROUP_ID, "Bring the grill", services.db.now() + 3600,
+                                    created_by="test")
+    create = tool_call("set_reminder", {"when": "in 3 hours" if result != "create_failed" else "in 1 minute ago",
+                                        "text": old.text})
+    cancel = tool_call("cancel_reminder", {"reminder_id": old.id})
+    scripts = {
+        "replaced": [[create], [cancel], "Moved the grill reminder."],
+        "create_failed": [[create], "The original is still scheduled."],
+        "old_already_sent": [[create], [cancel], "New reminder set. The old one already went out."],
+    }
+
+    class ReminderLLM(ScriptedLLM):
+        async def chat(self, messages, **kwargs):
+            if result == "old_already_sent" and len(self.calls) == 1:
+                services.reminders.mark_sent(old.id, 100)
+            return await super().chat(messages, **kwargs)
+
+    llm = services.llm = ReminderLLM(*scripts[result])
+    text = "move the grill reminder to three hours from now"
+    if command:
+        request = update(message(61, f"/remind {text}", command=True))
+        ctx = context(bot, text.split())
+        await wired.recorder.on_message(request, ctx)
+        await SkillCommands(services, wired.responder, BoardPublisher(services)).remind(request, ctx)
+        assert llm.tool_names() == ["set_reminder", "cancel_reminder"]
+        assert "Handle requests to schedule, move, revise or cancel" in llm.calls[0]["messages"][0]["content"]
+        assert f"Reminder request from /remind: {text}" in llm.calls[0]["messages"][2]["content"]
+    else:
+        await say(wired, bot, message(61, f"@naruto_bot {text}"))
+        assert {"set_reminder", "cancel_reminder", "reference_message"} <= set(llm.tool_names())
+    tools = {tool["function"]["name"]: tool["function"] for tool in llm.calls[0]["tools"]}
+    assert "later turn" in tools["set_reminder"]["description"]
+    assert "last known state" in tools["cancel_reminder"]["description"]
+    assert f"reminder {old.id}" in llm.calls[0]["messages"][2]["content"]
+    run = services.runs.recent()[0][0]
+    pending = services.reminders.for_chat(GROUP_ID, status="pending")
+    reminder, = pending
+    assert reminder.text == old.text and bot.sent[-1]["text"] == scripts[result][-1]
+    if result == "create_failed":
+        assert reminder.id == old.id and run.tool_names == ["set_reminder"]
+        assert run.tool_steps[0]["error"] is True
+    else:
+        assert reminder.id != old.id and reminder.due_at > old.due_at
+        assert run.tool_names == ["set_reminder", "cancel_reminder"]
+        assert run.tool_steps[0]["error"] is False
+        assert "set for" in tool_results(llm, 1)[-1]
+        assert run.tool_steps[1]["error"] is (result == "old_already_sent")
+        assert services.reminders.get(old.id).status == ("sent" if result == "old_already_sent" else "cancelled")
 
 
 async def test_a_clarifying_question_is_not_asked_again(services, wired, bot, chat):

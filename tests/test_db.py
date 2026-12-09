@@ -5,6 +5,7 @@ import pytest
 from naruto.db import open_database
 from naruto.db.board import BoardRepository, format_lines, parse_lines
 from naruto.db.chats import ChatRepository, infer_chat_type
+from naruto.db.database import Database
 from naruto.db.members import MemberRepository
 from naruto.db.people import PeopleRepository
 from naruto.db.messages import IMPORT, LIVE, MessageRepository, NewMessage, fts_query
@@ -53,7 +54,6 @@ def test_migrations_set_user_version_and_are_idempotent(db):
 
 def test_open_plan_proposals_are_closed_when_plan_cards_go(tmp_path):
     """Migration 16: plans are kept on the board now."""
-    from naruto.db.database import Database
     from naruto.db.plans import PlanRepository
     db = Database(str(tmp_path / "v15.db"))
     for version, script in enumerate(MIGRATIONS[:15], start=1):
@@ -66,6 +66,31 @@ def test_open_plan_proposals_are_closed_when_plan_cards_go(tmp_path):
     assert plans.get(open_plan.id).status == "cancelled"
     assert plans.get(open_plan.id).decided_by_name == "plan cards removed"
     assert plans.get(confirmed.id).decided_by_name == "Alice"  # history is kept
+    db.close()
+
+
+def test_reply_metadata_migration_preserves_history_and_records_observed_metadata(tmp_path):
+    db = Database(str(tmp_path / "v17.db"))
+    for version, script in enumerate(MIGRATIONS[:17], start=1):
+        db._conn.executescript(f"BEGIN; {script} PRAGMA user_version = {version}; COMMIT;")
+    db.execute("INSERT INTO messages (chat_id, origin_chat_id, source, message_id, sender_name, "
+               "date, text, created_at, thread_id) VALUES (?, ?, 'live', 70, 'Alice', 1000, ?, 1000, 3)",
+               (BASIC, BASIC, "🍥 Old caption"))
+    db.migrate()
+    messages = MessageRepository(db)
+    legacy = messages.get_live(BASIC, 70)
+    assert (legacy.text, legacy.thread_id) == ("🍥 Old caption", 3)
+    assert legacy.is_topic_message is None and legacy.text_entities is None
+    assert messages.search(BASIC, "caption")[0].id == legacy.id
+
+    entities = [{"type": "italic", "offset": 0, "length": 6}]
+    assert messages.apply_edit(BASIC, 70, text="Edited text", edit_date=1001,
+                               text_entities=entities, is_topic_message=False)
+    edited = messages.get(legacy.id)
+    assert (edited.text, edited.edit_date, edited.text_entities) == ("Edited text", 1001, entities)
+    assert edited.is_topic_message is False
+    new = messages.insert_live(live(BASIC, 71, "Plain text", is_topic_message=False, text_entities=[]))
+    assert new.is_topic_message is False and new.text_entities == []
     db.close()
 
 

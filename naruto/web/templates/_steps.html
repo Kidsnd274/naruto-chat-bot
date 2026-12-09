@@ -9,6 +9,11 @@
         <pre class="prompt">{{ step.note }}</pre>
       {% elif step.type == "fit" %}
         <strong>Fitted request {{ step.request }} to the input budget</strong> <span class="muted small">— about {{ step.tokens }} of {{ step.budget }} tokens{% if step.dropped %}; {{ step.dropped }} recent messages dropped{% endif %}{% if step.shortened %}; tool results shortened {{ step.shortened }} times{% endif %}</span>
+      {% elif step.type == "delivery" %}
+        <strong>Original-message delivery</strong>
+        <span class="badge">{{ step.status|replace('_', ' ') }}{% if step.uncertain and step.status != "unknown" %}, remainder uncertain{% endif %}</span>
+        <p class="small">{% if step.selected_row_id %}Source row {{ step.selected_row_id }} · {% endif %}Requested {{ step.requested_mode }}{% if step.actual_mode %} · Delivered as {{ step.actual_mode|replace('_', ' ') }}{% endif %}{% if step.target_message_id %} · Telegram target {{ step.target_message_id }}{% endif %}{% if step.delivered_ids %} · Sent {{ step.delivered_ids|join(', ') }}{% endif %}</p>
+        {% if step.reason %}<p class="small muted">{{ step.reason|replace('_', ' ') }}</p>{% endif %}
       {% elif step.type == "research" %}
         <strong>Research by {{ step.agent }}</strong>
         {% if step.status != "ok" %}<span class="badge {{ 'pending' if step.status == 'input-required' else 'error' }}">{{ step.status }}</span>{% endif %}

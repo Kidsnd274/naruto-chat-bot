@@ -127,6 +127,8 @@ class FakeBot:
         self.members_can_pin = False  # the group's default permissions (get_chat)
         self.fail_edit = False
         self.fail_send_texts: set[str] = set()  # sends of these texts are refused
+        self.send_errors: list[Exception | None] = []
+        self.send_attempts: list[dict] = []
         # Raised by the next delete_message calls (None: that call works).
         self.delete_errors: list[Exception | None] = []
         self.deleted: list[tuple[int, int]] = []
@@ -140,17 +142,21 @@ class FakeBot:
     async def send_message(self, chat_id, text, parse_mode=None, reply_parameters=None,
                            reply_markup=None, api_kwargs=None, message_thread_id=None,
                            disable_notification=None, **kwargs):
+        payload = {"chat_id": chat_id, "text": text, "parse_mode": parse_mode,
+                   "reply_parameters": reply_parameters, "reply_markup": reply_markup,
+                   "api_kwargs": api_kwargs, "message_thread_id": message_thread_id,
+                   "disable_notification": disable_notification,
+                   "link_preview_options": kwargs.get("link_preview_options")}
+        self.send_attempts.append(payload)
+        if self.send_errors and (error := self.send_errors.pop(0)) is not None:
+            raise error
         if parse_mode == "Markdown" and self.fail_markdown:
             raise BadRequest("Can't parse entities")
         if api_kwargs and "ephemeral_message_parameters" in api_kwargs and self.fail_ephemeral:
             raise BadRequest("Ephemeral messages are not available")
         if text in self.fail_send_texts:
             raise Forbidden("Forbidden: bot was kicked from the group chat")
-        self.sent.append({"chat_id": chat_id, "text": text, "parse_mode": parse_mode,
-                          "reply_parameters": reply_parameters, "reply_markup": reply_markup,
-                          "api_kwargs": api_kwargs, "message_thread_id": message_thread_id,
-                          "disable_notification": disable_notification,
-                          "link_preview_options": kwargs.get("link_preview_options")})
+        self.sent.append(payload)
         self._next_id += 1
         chat = group(chat_id) if chat_id < 0 else Chat(chat_id, "private")
         return Message(message_id=self._next_id, date=at(60), chat=chat,

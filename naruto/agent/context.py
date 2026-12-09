@@ -65,6 +65,7 @@ class Prompt:
     dropped: int
     image_count: int
     window_ids: list[int] = field(default_factory=list)
+    request_ids: tuple[int, ...] = ()
 
 
 def _truncate(text: str, limit: int) -> str:
@@ -125,8 +126,16 @@ class ContextBuilder:
             {m.sender_id for m in window} | {trigger.sender_id})
         self._descriptions = self.services.messages.descriptions(
             [m.id for m in window] + [trigger.id])
-        current = self._current_request(trigger, window, images, bot, tz, note, now,
-                                        state=self._shared_state(chat, tz))
+        target = (self.services.messages.get(trigger.reply_to_row_id)
+                  if trigger.reply_to_row_id is not None else None)
+        if target is not None and (target.chat_id != chat.chat_id or target.deleted_at is not None):
+            target = None
+        shared_state = self._shared_state(chat, tz)
+
+        def current(kept_ids):
+            return self._current_request(trigger, target, kept_ids, images, bot, tz,
+                                         note, now, state=shared_state)
+
         header = self._chat_header(chat, bot)
         background = self._background(chat, window, tz)
         if background:
@@ -145,6 +154,8 @@ class ContextBuilder:
             dropped=dropped,
             image_count=len(images),
             window_ids=[m.id for m in kept],
+            request_ids=tuple(row_id for row_id in (trigger.id, target.id if target else 0)
+                              if row_id > 0),
         )
 
     def _fit_budget(self, system, header, window, current, bot, tz, reserved_tokens=0):
@@ -162,7 +173,7 @@ class ContextBuilder:
             return [
                 {"role": "system", "content": system},
                 {"role": "user", "content": context},
-                {"role": "user", "content": current},
+                {"role": "user", "content": current(kept_ids)},
             ]
 
         messages = assemble(0)
@@ -322,7 +333,8 @@ class ContextBuilder:
             previous_id = message.id
         return lines
 
-    def describe_messages(self, messages: list[StoredMessage], bot: BotIdentity) -> str:
+    def describe_messages(self, messages: list[StoredMessage], bot: BotIdentity, *,
+                          prefix: str = "", row_headers: list[tuple[int, int]] | None = None) -> str:
         """Messages as dated transcript lines, for tool results."""
         tz = self.services.timezone()
         self._names.update(self.services.people.display_names(
@@ -330,13 +342,19 @@ class ContextBuilder:
         self._descriptions.update(self.services.messages.descriptions(
             m.id for m in messages if m.media_kind))
         kept_ids = {m.id for m in messages}
-        lines = []
+        lines = [prefix] if prefix else []
+        position = len(prefix) + 1 if prefix else 0
         previous_id = None
         for message in messages:
             when = datetime.fromtimestamp(message.date, tz).strftime("%a %d %b %Y, %H:%M")
             reply = self._reply_link(message, previous_id, kept_ids, bot)
-            lines.append(f"[{message.id}] {self._name(message, bot)} ({when}){reply}: "
-                         f"{self._body(message, bot)}")
+            origin = " (imported)" if not message.is_live else ""
+            header = f"[{message.id}] {self._name(message, bot)} ({when}){origin}{reply}:"
+            if row_headers is not None:
+                row_headers.append((message.id, position + len(header)))
+            line = f"{header} {self._body(message, bot)}"
+            lines.append(line)
+            position += len(line) + 1
             previous_id = message.id
         return "\n".join(lines)
 
@@ -353,8 +371,8 @@ class ContextBuilder:
             out.append(line)
         return "\n".join(out)
 
-    def _current_request(self, trigger: StoredMessage, window: list[StoredMessage],
-                         images, bot: BotIdentity, tz: tzinfo,
+    def _current_request(self, trigger: StoredMessage, target: StoredMessage | None,
+                         kept_ids: set[int], images, bot: BotIdentity, tz: tzinfo,
                          note: str | None = None,
                          now: datetime | None = None, state: str = "") -> str | list[dict]:
         now = now or self.services.now()
@@ -368,17 +386,14 @@ class ContextBuilder:
         if trigger.id != EPHEMERAL_TRIGGER_ID:
             head = f"[{trigger.id}] {head}"
         extra = ""
-        window_ids = {m.id for m in window}
-        if trigger.reply_to_row_id is not None:
-            head += f", replying to [{trigger.reply_to_row_id}]"
-            if trigger.reply_to_row_id not in window_ids:
-                target = self.services.messages.get(trigger.reply_to_row_id)
-                if target is not None:
-                    target_when = datetime.fromtimestamp(target.date, tz)
-                    extra = (f"\nIt replies to this earlier message:\n"
-                             f"[{target.id}] {self._name(target, bot)} "
-                             f"({target_when.strftime('%a %d %b, %H:%M')}): "
-                             f"{self._body(target, bot)}")
+        if target is not None:
+            head += f", replying to [{target.id}]"
+            if target.id not in kept_ids:
+                target_when = datetime.fromtimestamp(target.date, tz)
+                extra = (f"\nIt replies to this earlier message:\n"
+                         f"[{target.id}] {self._name(target, bot)} "
+                         f"({target_when.strftime('%a %d %b, %H:%M')}): "
+                         f"{self._body(target, bot)}")
         elif trigger.reply_to_snippet:
             head += ", replying to a message you can't see"
             extra = f"\nThat message: {trigger.reply_to_snippet}"

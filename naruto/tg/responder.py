@@ -7,10 +7,12 @@ the model server through the LLM client's queue.
 """
 
 import asyncio
+from dataclasses import replace
 import logging
+from typing import Callable
 
-from telegram import Message, Update
-from telegram.error import TelegramError
+from telegram import Message, ReplyParameters, Update
+from telegram.error import BadRequest, ChatMigrated, NetworkError, TelegramError
 from telegram.ext import ContextTypes
 
 from naruto import media
@@ -27,7 +29,8 @@ from naruto.db.messages import StoredMessage
 from naruto.services import BotIdentity, Services
 from naruto.tg.progress import Progress
 from naruto.tg.recorder import GROUP_TYPES, Recorder, has_content
-from naruto.tg.sending import send_text, topic_of, typing
+from naruto.tg.references import ReferenceDelivery, reference_fallback, resolve_reference
+from naruto.tg.sending import missing_reply_target, send_text, topic_of, typing
 
 logger = logging.getLogger(__name__)
 
@@ -178,6 +181,9 @@ class Responder:
         So does the answer after a research lookup that found nothing: it
         says what couldn't be checked (plans/HERMES_RESEARCH_PLAN.md)."""
         placeholder = progress is not None and progress.message is not None
+        if outcome.reference is not None and outcome.text and not outcome.fallback:
+            return await self._deliver_reference(telegram_bot, chat, message, outcome,
+                                                 progress if placeholder else None)
         if placeholder and outcome.text and (outcome.fallback or outcome.research_failed):
             shown = await progress.show(outcome.text)
             if shown is not None:
@@ -192,7 +198,7 @@ class Responder:
                 await progress.discard()
             return []
         try:
-            sent = await self._send(telegram_bot, chat, message, outcome.text,
+            sent = await self._send(telegram_bot, message, outcome.text,
                                     reply=outcome.threaded and not outcome.fallback)
         except TelegramError as exc:
             if not placeholder:
@@ -211,18 +217,110 @@ class Responder:
                                       reply_message_ids=[m.message_id for m in sent])
         return sent
 
-    async def _send(self, telegram_bot, chat: Chat, message: Message, text: str,
-                    *, reply: bool) -> list[Message]:
-        sent = await send_text(
-            telegram_bot, message.chat_id, text,
+    async def _deliver_reference(self, telegram_bot, chat: Chat, message: Message,
+                                 outcome: RunOutcome, progress: Progress | None) -> list[Message]:
+        reference = outcome.reference
+        assert reference is not None
+        delivery = resolve_reference(self.services, chat.chat_id, message, reference, outcome.text)
+        sent: list[Message] = []
+        destination = message.chat_id
+        actual_mode = None
+        target_id = None
+        error = None
+        uncertain = False
+
+        def accepted(sent_message: Message, applied_reply: ReplyParameters | None) -> None:
+            nonlocal actual_mode, target_id, delivery
+            if not sent and applied_reply is not None:
+                target_id = applied_reply.message_id
+                actual_mode = "quote" if applied_reply.quote is not None else "reply"
+                if delivery.mode == "quote" and actual_mode == "reply":
+                    delivery = replace(delivery, mode="reply", reply=applied_reply, reason="quote_rejected")
+            sent.append(sent_message)
+
+        async def send():
+            await self._send(telegram_bot, message, delivery.text, reply=False,
+                             reference=delivery, destination=destination, on_sent=accepted)
+
+        try:
+            try:
+                await send()
+            except BadRequest as exc:
+                if sent or delivery.reply is None or not missing_reply_target(exc):
+                    raise
+                delivery = reference_fallback(self.services, reference, outcome.text, "target_rejected")
+                await send()
+            except ChatMigrated as exc:
+                if sent or message.chat.type != "group" or topic_of(message) is not None:
+                    raise
+                destination = exc.new_chat_id
+                delivery = reference_fallback(self.services, reference, outcome.text, "chat_migrated")
+                await send()
+            actual_mode = actual_mode or delivery.mode
+            if actual_mode == "link" and reference.source is not None:
+                target_id = reference.source.message_id
+        except TelegramError as exc:
+            uncertain = isinstance(exc, NetworkError) and not isinstance(exc, BadRequest)
+            problem = "Delivery uncertain" if uncertain else "Send failed"
+            error = f"{problem}: {type(exc).__name__}: {exc}"[:500]
+            if progress is None:
+                raise
+            logger.warning("Couldn't finish sending the answer of run %s: %s", outcome.run_id, exc)
+            if sent:
+                await progress.discard()
+            else:
+                shown = await progress.show(NOT_SENT_TEXT)
+                if shown is not None:
+                    self.recorder.record_sent(shown.chat_id, shown)
+            return []
+        except asyncio.CancelledError:
+            uncertain = True
+            error = "Delivery cancelled during a send."
+            raise
+        except Exception as exc:
+            error = f"Delivery failed: {type(exc).__name__}: {exc}"[:500]
+            raise
+        finally:
+            if error is None:
+                status = "target_unavailable" if actual_mode == "failure_notice" else "ok"
+            else:
+                status = "partial" if sent else "unknown" if uncertain else "failed"
+            self.services.runs.record_delivery(outcome.run_id, {
+                "type": "delivery",
+                "selected_row_id": reference.source.id if reference.source else None,
+                "requested_mode": reference.mode,
+                "actual_mode": actual_mode,
+                "target_message_id": target_id,
+                "delivered_ids": [entry.message_id for entry in sent],
+                "destination_chat_id": destination,
+                "status": status,
+                "uncertain": uncertain,
+                "reason": delivery.reason,
+            }, error=error)
+        if progress is not None:
+            await progress.discard()
+        return [] if delivery.mode == "failure_notice" else sent
+
+    async def _send(self, telegram_bot, message: Message, text: str, *, reply: bool,
+                    reference: ReferenceDelivery | None = None, destination: int | None = None,
+                    on_sent: Callable[[Message, ReplyParameters | None], None] | None = None
+                    ) -> list[Message]:
+        def record(sent_message, applied_reply):
+            if on_sent is not None:
+                on_sent(sent_message, applied_reply)
+            self.recorder.record_sent(sent_message.chat_id, sent_message)
+
+        return await send_text(
+            telegram_bot, destination if destination is not None else message.chat_id, text,
             reply_to=message.message_id if reply else None,
             thread_id=topic_of(message),
             on_migrated=self.services.chats.migrate,
             preview=self.services.settings.for_chat(message.chat_id)["behaviour.link_preview"],
+            reply_parameters=reference.reply if reference else None,
+            strict=reference is not None,
+            verified_link=reference.link if reference else None,
+            on_sent=record,
         )
-        for sent_message in sent:
-            self.recorder.record_sent(sent_message.chat_id, sent_message)
-        return sent
 
     async def _images(self, message: Message, trigger: StoredMessage) -> list[ImageInput]:
         """Download images on demand: the trigger's own, and the one it replies

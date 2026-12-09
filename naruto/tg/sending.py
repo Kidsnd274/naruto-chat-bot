@@ -5,10 +5,12 @@ import asyncio
 from contextlib import asynccontextmanager
 import logging
 import re
+from typing import Callable
 
 from telegram import LinkPreviewOptions, Message, ReplyParameters
 from telegram.constants import ChatAction
 from telegram.error import BadRequest, ChatMigrated, TelegramError
+from telegram.helpers import escape_markdown
 
 logger = logging.getLogger(__name__)
 
@@ -108,9 +110,15 @@ def link_preview(mode: str | None, text: str) -> LinkPreviewOptions | None:
     return None
 
 
-def _formatted(mode: str | None, text: str) -> str:
+def _formatted(mode: str | None, text: str, *, verified_link: str | None = None) -> str:
     """The Markdown text to send; the plain-text fallback sends ``text``."""
-    return source_links(text) if mode == "source_links" else text
+    if mode == "source_links":
+        return source_links(text)
+    if verified_link:
+        for start, end, url in reversed(_bare_links(text)):
+            if url == verified_link:
+                text = text[:start] + escape_markdown(url) + text[end:]
+    return text
 
 
 def topic_of(message) -> int | None:
@@ -122,22 +130,47 @@ def topic_of(message) -> int | None:
     return None
 
 
-async def _send_one(bot, chat_id: int, text: str, reply_to: int | None, *,
-                    markdown: str | None = None, plain: bool = False, **options) -> Message:
+def missing_reply_target(error: BadRequest) -> bool:
+    detail = str(error).lower().replace("_", " ")
+    return any(part in detail for part in (
+        "message to be replied not found", "message to be replied to not found",
+        "message to reply not found", "replied message not found", "reply message not found",
+        "reply to message not found", "reply message id invalid", "reply message id is invalid",
+        "message can't be replied", "message cannot be replied",
+    ))
+
+
+def _rejected_quote(detail: str) -> bool:
+    return "quote" in detail and any(word in detail for word in (
+        "invalid", "not found", "too long", "does not match", "doesn't match", "empty",
+        "not allowed", "unsupported",
+    ))
+
+
+async def _send_one(bot, chat_id: int, text: str, reply: ReplyParameters | None, *,
+                    markdown: str | None = None, plain: bool = False, strict: bool = False,
+                    **options) -> tuple[Message, ReplyParameters | None]:
     """Send ``markdown`` (default ``text``) as Markdown, or ``text`` as plain
     text if Telegram can't parse it."""
-    reply = (ReplyParameters(message_id=reply_to, allow_sending_without_reply=True)
-             if reply_to is not None else None)
-    if plain:
-        return await bot.send_message(chat_id=chat_id, text=text, reply_parameters=reply, **options)
-    try:
-        return await bot.send_message(chat_id=chat_id, text=markdown or text,
-                                      parse_mode="Markdown", reply_parameters=reply, **options)
-    except BadRequest as exc:
-        # Usually "can't parse entities": the model wrote unbalanced Markdown.
-        logger.warning("Markdown send failed (%s); sending plain text.", exc.message)
-        return await bot.send_message(chat_id=chat_id, text=text, reply_parameters=reply,
-                                      **options)
+    while True:
+        try:
+            formatting = {} if plain else {"parse_mode": "Markdown"}
+            sent = await bot.send_message(chat_id=chat_id, text=text if plain else markdown or text,
+                                          reply_parameters=reply, **formatting, **options)
+            return sent, reply
+        except BadRequest as exc:
+            detail = exc.message.lower().replace("_", " ")
+            if strict and reply is not None and reply.quote is not None and _rejected_quote(detail):
+                # The quote was rejected. Keep the same strict target and any
+                # plain-text recovery already applied to this chunk.
+                logger.info("Quote rejected (%s); replying to the whole message.", exc.message)
+                reply = ReplyParameters(message_id=reply.message_id, allow_sending_without_reply=False)
+            elif not plain and (not strict or "can't parse entities" in detail
+                                or "cannot parse entities" in detail):
+                logger.warning("Markdown send failed (%s); sending plain text.", exc.message)
+                plain = True
+            else:
+                raise
 
 
 async def send_text(
@@ -151,13 +184,18 @@ async def send_text(
     plain: bool = False,
     on_migrated=None,
     preview: str | None = None,
+    reply_parameters: ReplyParameters | None = None,
+    strict: bool = False,
+    verified_link: str | None = None,
+    on_sent: Callable[[Message, ReplyParameters | None], None] | None = None,
 ) -> list[Message]:
     """Send ``text`` (split if long). Only the first chunk is a threaded
     reply; every chunk goes to the forum topic ``thread_id``. ``silent``
     sends without a notification. ``preview`` is the Link previews setting
     (None: Telegram's default). If the group was upgraded to a supergroup,
     ``on_migrated(old, new)`` is called and the send is retried once on the
-    new ID."""
+    new ID. On strict sends, the caller handles migration and any loss of
+    the selected target. ``on_sent`` runs after each acknowledged chunk."""
     options: dict = {}
     if thread_id is not None:
         options["message_thread_id"] = thread_id
@@ -165,18 +203,28 @@ async def send_text(
         options["disable_notification"] = True
     sent = []
     for index, chunk in enumerate(split_message(text)):
-        target_reply = reply_to if index == 0 else None
-        chunk_options = dict(options, markdown=_formatted(preview, chunk), plain=plain)
+        reply = None
+        if index == 0:
+            reply = reply_parameters
+            if reply is None and reply_to is not None:
+                reply = ReplyParameters(message_id=reply_to, allow_sending_without_reply=True)
+        markdown = _formatted(preview, chunk, verified_link=verified_link)
+        chunk_options = dict(options, markdown=markdown, plain=plain, strict=strict)
         preview_options = link_preview(preview, chunk)
         if preview_options is not None:
             chunk_options["link_preview_options"] = preview_options
         try:
-            sent.append(await _send_one(bot, chat_id, chunk, target_reply, **chunk_options))
+            accepted, applied = await _send_one(bot, chat_id, chunk, reply, **chunk_options)
         except ChatMigrated as exc:
             if on_migrated is not None:
                 on_migrated(chat_id, exc.new_chat_id)
+            if strict:
+                raise
             chat_id = exc.new_chat_id
-            sent.append(await _send_one(bot, chat_id, chunk, None, **chunk_options))
+            accepted, applied = await _send_one(bot, chat_id, chunk, None, **chunk_options)
+        sent.append(accepted)
+        if on_sent is not None:
+            on_sent(accepted, applied)
     return sent
 
 

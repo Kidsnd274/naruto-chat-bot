@@ -12,13 +12,15 @@ from telegram import (
     ChatPermissions,
     Dice,
     Document,
+    MessageEntity,
     MessageOriginUser,
     Sticker,
 )
-from telegram.error import BadRequest, ChatMigrated, Forbidden, RetryAfter
+from telegram.error import BadRequest, ChatMigrated, Forbidden, RetryAfter, TimedOut
 
 import fakes
-from fakes import ALICE, BOB, BOT_ID, GROUP_ID, OWNER, OWNER_ID, FakeBot, context, message, update
+from fakes import (ALICE, BOB, BOT_ID, GROUP_ID, OWNER, OWNER_ID, FakeBot, ScriptedLLM,
+                   context, message, tool_call, update)
 from naruto import markers
 from naruto.db.messages import IMPORT, NewMessage
 from naruto.llm import ChatResult, LLMError
@@ -28,7 +30,9 @@ from naruto.tg.board import BoardPublisher
 from naruto.tg.bot import sanitize_updates
 from naruto.tg.commands import GroupCommands, parse_alias_args
 from naruto.tg.content import ephemeral_message_id, forwarded_from, media_of, reply_snippet, to_new_message
+from naruto.tg.progress import Progress
 from naruto.tg.recorder import Recorder
+from naruto.tg.references import TARGET_FAILURE_TEXT
 from naruto.tg.responder import FAILURE_TEXT, Responder, is_trigger
 from naruto.tg.sending import send_ephemeral, send_text, split_message
 
@@ -514,6 +518,218 @@ async def test_empty_model_answer_sends_nothing(services, wired, bot):
     services.llm = FakeLLM(text="   ")
     await run_message(wired, bot, message(10, "@naruto_bot hi"))
     assert bot.sent == []
+
+
+async def select_reference(services, wired, bot, source, trigger, *, answer="Found it.", **args):
+    await wired.recorder.on_message(update(trigger), context(bot))
+    chat = services.chats.get(trigger.chat_id)
+    stored_trigger = services.messages.get_live(trigger.chat_id, trigger.message_id)
+    services.llm = ScriptedLLM(
+        [tool_call("reference_message", {"message_id": source.id, **args})], answer)
+    outcome = await wired.responder.run(bot, chat, trigger, stored_trigger, services.status.bot,
+                                        show_typing=False)
+    assert outcome.reference.source.id == source.id
+    return chat, outcome
+
+
+@pytest.mark.parametrize("source_topic, expected", [(77, "reply"), (78, "attribution"),
+                                                     (None, "attribution")])
+async def test_selected_reply_obeys_forum_topic(services, wired, bot, source_topic, expected):
+    enable(services, SUPER_ID)
+    group = Chat(SUPER_ID, "supergroup", is_forum=True)
+    original = fakes.photo_message(190, chat=group, message_thread_id=source_topic,
+                                   is_topic_message=True, offset=-1)
+    await wired.recorder.on_message(update(original), context(bot))
+    source = services.messages.get_live(SUPER_ID, 190)
+    if source_topic is None:
+        services.db.execute("UPDATE messages SET is_topic_message = NULL WHERE id = ?", (source.id,))
+    trigger = message(191, "@naruto_bot find the photo", chat=group, message_thread_id=77,
+                      is_topic_message=True)
+    chat, outcome = await select_reference(services, wired, bot, source, trigger)
+    await wired.responder.deliver(bot, chat, trigger, outcome)
+    sent, = bot.sent
+    assert (sent["chat_id"], sent["message_thread_id"]) == (SUPER_ID, 77)
+    if expected == "reply":
+        assert sent["reply_parameters"].message_id == 190
+        assert sent["reply_parameters"].quote is None
+    else:
+        assert sent["reply_parameters"] is None and "Original message by Alice" in sent["text"]
+    assert services.runs.get(outcome.run_id).steps[-1]["actual_mode"] == expected
+
+
+@pytest.mark.parametrize("username, preview, rendered_link", [
+    (None, "off", "https://t.me/c/4001/190?thread=77"),
+    ("bbq_crew_news", "off", r"https://t.me/bbq\_crew\_news/190?thread=77"),
+    ("bbq_crew_news", "source_links", "[Source](https://t.me/bbq_crew_news/190?thread=77)"),
+])
+async def test_selected_link_uses_live_metadata_and_requested_preview(
+        services, wired, bot, username, preview, rendered_link):
+    enable(services, SUPER_ID)
+    services.settings.set("behaviour.link_preview", preview, actor="test")
+    group = Chat(SUPER_ID, "supergroup", username=username, is_forum=True)
+    source_msg = message(190, "The plan", chat=group, message_thread_id=77, is_topic_message=True)
+    await wired.recorder.on_message(update(source_msg), context(bot))
+    source = services.messages.get_live(SUPER_ID, 190)
+    trigger = message(191, "@naruto_bot link the original", chat=group, offset=1,
+                      message_thread_id=78, is_topic_message=True)
+    chat, outcome = await select_reference(services, wired, bot, source, trigger, mode="link")
+    await wired.responder.deliver(bot, chat, trigger, outcome)
+    sent, = bot.sent
+    assert (sent["chat_id"], sent["message_thread_id"], sent["reply_parameters"]) == (SUPER_ID, 78, None)
+    assert sent["text"] == f"Found it.\n\n{rendered_link}"
+    assert sent["link_preview_options"].is_disabled
+    assert services.runs.get(outcome.run_id).steps[-1]["actual_mode"] == "link"
+
+
+async def test_link_in_basic_group_falls_back_to_reply_in_ordinary_chain(services, wired, bot):
+    enable(services)
+    await wired.recorder.on_message(update(message(190, "The plan", message_thread_id=99)), context(bot))
+    source = services.messages.get_live(GROUP_ID, 190)
+    trigger = message(191, "@naruto_bot link the original", offset=1, message_thread_id=55)
+    chat, outcome = await select_reference(services, wired, bot, source, trigger, mode="link")
+    await wired.responder.deliver(bot, chat, trigger, outcome)
+    sent, = bot.sent
+    assert sent["message_thread_id"] is None
+    assert sent["reply_parameters"].message_id == 190
+    assert services.runs.get(outcome.run_id).steps[-1]["reason"] == "link_unavailable"
+
+
+async def test_imported_source_with_matching_live_id_is_attribution_only(services, wired, bot):
+    enable(services)
+    services.messages.insert_imported([NewMessage(GROUP_ID, GROUP_ID, IMPORT, 190, "Bob",
+                                                   fakes.T0 - 1, text="Archived plan", import_id=1)])
+    source, = services.messages.search(GROUP_ID, "Archived")
+    await wired.recorder.on_message(update(message(190, "A different live message")), context(bot))
+    trigger = message(191, "@naruto_bot link the original from Bob", offset=1)
+    chat, outcome = await select_reference(services, wired, bot, source, trigger, mode="link")
+    await wired.responder.deliver(bot, chat, trigger, outcome)
+    sent, = bot.sent
+    assert sent["reply_parameters"] is None and "Imported message by Bob" in sent["text"]
+    assert "https://t.me" not in sent["text"]
+    assert services.runs.get(outcome.run_id).steps[-1]["reason"] == "imported_source"
+
+
+async def test_reference_revalidates_after_edit_and_keeps_the_original_target(services, wired, bot):
+    enable(services)
+    source_msg = fakes.photo_message(190, "🍥 Original", caption_entities=[MessageEntity("bold", 3, 8)])
+    await wired.recorder.on_message(update(source_msg), context(bot))
+    source = services.messages.get_live(GROUP_ID, 190)
+    trigger = message(191, "@naruto_bot quote it", offset=1)
+    chat, outcome = await select_reference(services, wired, bot, source, trigger, quote="Original")
+    edited = fakes.photo_message(190, "New caption", caption_entities=[MessageEntity("italic", 0, 3)])
+    await wired.recorder.on_edit(update(edited=edited), context(bot))
+    current = services.messages.get(source.id)
+    assert current.text == "New caption" and current.text_entities == [{"type": "italic", "offset": 0, "length": 3}]
+    await wired.responder.deliver(bot, chat, trigger, outcome)
+    reply = bot.sent[0]["reply_parameters"]
+    assert reply.message_id == 190 and reply.quote is None
+    assert services.runs.get(outcome.run_id).steps[-1]["reason"] == "quote_changed"
+
+
+async def test_legacy_quote_uses_original_text_and_a_strict_target(services, wired, bot):
+    enable(services)
+    source = services.messages.insert_live(NewMessage(GROUP_ID, GROUP_ID, "live", 190, "Bob",
+                                                     fakes.T0, text="🍥 Bring the grill"))
+    trigger = message(191, "@naruto_bot quote it", offset=1)
+    chat, outcome = await select_reference(services, wired, bot, source, trigger, quote="Bring the grill")
+    await wired.responder.deliver(bot, chat, trigger, outcome)
+    assert bot.sent[0]["reply_parameters"].to_dict() == {
+        "allow_sending_without_reply": False, "message_id": 190, "quote": "Bring the grill",
+        "quote_position": 3,
+    }
+
+
+async def test_a_pre_upgrade_source_cannot_target_the_same_id_in_the_new_chat(services, wired, bot):
+    enable(services)
+    await wired.recorder.on_message(update(message(190, "Before the upgrade")), context(bot))
+    source = services.messages.get_live(GROUP_ID, 190)
+    services.chats.migrate(GROUP_ID, SUPER_ID)
+    group = Chat(SUPER_ID, "supergroup")
+    await wired.recorder.on_message(update(message(190, "Different message", chat=group, offset=1)),
+                                    context(bot))
+    trigger = message(191, "@naruto_bot find the original", chat=group, offset=2)
+    chat, outcome = await select_reference(services, wired, bot, source, trigger)
+    await wired.responder.deliver(bot, chat, trigger, outcome)
+    sent, = bot.sent
+    assert sent["chat_id"] == SUPER_ID and sent["reply_parameters"] is None
+    assert services.runs.get(outcome.run_id).steps[-1]["reason"] == "unverified_coordinates"
+
+
+@pytest.mark.parametrize("required", [False, True])
+@pytest.mark.parametrize("failure", ["deleted", "telegram", "migrated"])
+async def test_unavailable_source_falls_back_without_broadcasting_required_text(
+        services, wired, bot, required, failure):
+    enable(services)
+    await wired.recorder.on_message(update(message(190, "Original")), context(bot))
+    source = services.messages.get_live(GROUP_ID, 190)
+    trigger = message(191, "@naruto_bot post the reply", offset=1)
+    chat, outcome = await select_reference(services, wired, bot, source, trigger,
+                                           answer="Requested text.", require_target=required)
+    if failure == "deleted":
+        services.messages.mark_deleted(source.id)
+    elif failure == "telegram":
+        bot.send_errors = [BadRequest("Message to be replied not found")]
+    else:
+        bot.send_errors = [ChatMigrated(SUPER_ID)]
+    await wired.responder.deliver(bot, chat, trigger, outcome)
+    sent, = bot.sent
+    assert sent["chat_id"] == (SUPER_ID if failure == "migrated" else GROUP_ID)
+    assert sent["reply_parameters"] is None
+    assert len(bot.send_attempts) == (1 if failure == "deleted" else 2)
+    if required:
+        assert sent["text"] == TARGET_FAILURE_TEXT
+    else:
+        assert sent["text"].startswith("Requested text.\n\nOriginal message by Alice")
+    step = services.runs.get(outcome.run_id).steps[-1]
+    assert step["actual_mode"] == ("failure_notice" if required else "attribution")
+    assert step["reason"] == {"deleted": "source_unavailable", "telegram": "target_rejected",
+                              "migrated": "chat_migrated"}[failure]
+
+
+@pytest.mark.parametrize("errors", [
+    ("Can't parse entities", "Quote text not found"),
+    ("Quote text not found", "Can't parse entities"),
+])
+async def test_quote_rejection_and_markdown_recovery_are_independent(services, wired, bot, errors):
+    enable(services)
+    await wired.recorder.on_message(update(message(190, "Original passage")), context(bot))
+    source = services.messages.get_live(GROUP_ID, 190)
+    trigger = message(191, "@naruto_bot quote it", offset=1)
+    chat, outcome = await select_reference(services, wired, bot, source, trigger, quote="passage")
+    bot.send_errors = [BadRequest(error) for error in errors]
+    await wired.responder.deliver(bot, chat, trigger, outcome)
+    assert len(bot.send_attempts) == 3
+    assert all(a["reply_parameters"].message_id == 190 for a in bot.send_attempts)
+    sent, = bot.sent
+    assert sent["parse_mode"] is None and sent["reply_parameters"].quote is None
+    assert services.runs.get(outcome.run_id).steps[-1]["reason"] == "quote_rejected"
+
+
+@pytest.mark.parametrize("failure", [None, TimedOut("timeout"), BadRequest("Unknown error")])
+async def test_split_reference_records_accepted_chunks_and_cleans_placeholder(
+        services, wired, bot, failure):
+    enable(services, SUPER_ID)
+    group = Chat(SUPER_ID, "supergroup", is_forum=True)
+    topic = {"chat": group, "is_topic_message": True, "message_thread_id": 77}
+    await wired.recorder.on_message(update(message(190, "Original", **topic)), context(bot))
+    source = services.messages.get_live(SUPER_ID, 190)
+    trigger = message(191, "@naruto_bot reply to the original", offset=1, **topic)
+    chat, outcome = await select_reference(services, wired, bot, source, trigger,
+                                           answer="a" * 4000 + "\n\nlast chunk")
+    progress = Progress(services, bot, SUPER_ID, 191, skill="banter", after_seconds=0, thread_id=77)
+    progress.message = await bot.send_message(SUPER_ID, "Reading…", message_thread_id=77)
+    bot.send_errors = [None, failure]
+    await wired.responder.deliver(bot, chat, trigger, outcome, progress=progress)
+    placeholder, first, last = bot.send_attempts
+    assert [s["message_thread_id"] for s in (placeholder, first, last)] == [77, 77, 77]
+    assert first["reply_parameters"].message_id == 190 and last["reply_parameters"] is None
+    assert len(bot.sent) == (2 if failure else 3) and bot.deleted == [(SUPER_ID, 901)]
+    run = services.runs.get(outcome.run_id)
+    assert run.reply_message_ids == ([902] if failure else [902, 903])
+    assert services.messages.get_live(SUPER_ID, 902).text == "a" * 4000
+    step = run.steps[-1]
+    assert (step["actual_mode"], step["status"], step["uncertain"]) == (
+        "reply", "partial" if failure else "ok", isinstance(failure, TimedOut))
 
 
 async def test_markdown_failure_falls_back_to_plain_text(services, wired, bot):

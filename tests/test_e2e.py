@@ -80,6 +80,46 @@ async def test_mention_in_enabled_group_gets_a_reply(running):
     assert "when's the bbq?" in runs[0].prompt[1]["content"]
 
 
+async def test_search_select_and_send_original_caption_quote(running):
+    fake, services = running
+    services.chats.upsert_seen(CHAT, title="BBQ crew")
+    services.chats.set_status(CHAT, "enabled")
+    for key in ("context.recent_window", "context.window_step"):
+        services.settings.set(key, 1, actor="test")
+    now = int(time.time())
+    fake.push_message(None, message_id=210, date=now - 20, caption="🍥 Before the grill, please.",
+                      caption_entities=[{"type": "bold", "offset": 3, "length": 16}],
+                      photo=[{"file_id": "pic", "file_unique_id": "pic-u", "width": 10, "height": 10}])
+    fake.push_message("Other topic", message_id=211, date=now - 10)
+    await fake.settle()
+    source = services.messages.get_live(CHAT, 210)
+    assert source.text_entities == [{"type": "bold", "offset": 3, "length": 16}]
+    services.llm = ScriptedLLM(
+        [tool_call("search_chat", {"query": "grill"})],
+        [tool_call("reference_message", {"message_id": source.id, "quote": " the grill, "})],
+        "[REPLY] This is the one.",
+    )
+    fake.push_message("@naruto_bot find the original and quote the passage", message_id=212)
+    await fake.wait_for("setMessageReaction", 2)
+    reply, = fake.sent("sendMessage")
+    assert source.id not in (210, 212)
+    assert reply["chat_id"] == CHAT and reply["text"] == "This is the one."
+    assert reply["reply_parameters"] == {
+        "message_id": 210, "allow_sending_without_reply": False, "quote": " the grill, ",
+        "quote_position": 9, "quote_entities": [{"type": "bold", "offset": 0, "length": 10}],
+    }
+    assert f"[{source.id}]" not in services.llm.calls[0]["messages"][1]["content"]
+    run = services.runs.recent()[0][0]
+    assert run.tool_names == ["search_chat", "reference_message"]
+    assert run.steps[-1] == {
+        "type": "delivery", "selected_row_id": source.id, "requested_mode": "reply",
+        "actual_mode": "quote", "target_message_id": 210, "delivered_ids": run.reply_message_ids,
+        "destination_chat_id": CHAT, "status": "ok", "uncertain": False, "reason": None,
+    }
+    sent = services.messages.get_live(CHAT, run.reply_message_ids[0])
+    assert sent.from_bot and sent.text == "This is the one."
+
+
 async def test_pending_group_is_silent_and_owner_is_asked(running):
     fake, services = running
     fake.push_message("@naruto_bot hello?", user=ALICE)

@@ -961,6 +961,12 @@ _V17_GROUP_RESET = """
 ALTER TABLE chats ADD COLUMN reset_version INTEGER NOT NULL DEFAULT 0;
 """
 
+_V18_REPLY_METADATA = """
+-- NULL means this metadata was never observed (old live rows and imports).
+ALTER TABLE messages ADD COLUMN is_topic_message INTEGER;
+ALTER TABLE messages ADD COLUMN text_entities TEXT;
+"""
+
 MIGRATIONS: list[str] = [
     _V1_FOUNDATIONS,
     _V2_AGENT_RUNS,
@@ -979,6 +985,7 @@ MIGRATIONS: list[str] = [
     _V15_DELETED_MESSAGES,
     _V16_NO_PLAN_CARDS,
     _V17_GROUP_RESET,
+    _V18_REPLY_METADATA,
 ]
 
 # Tables whose rows belong to one chat and move with it on a group upgrade.

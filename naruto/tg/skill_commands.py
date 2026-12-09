@@ -57,7 +57,8 @@ def summary_scope(args: list[str], tz, now: float | None = None) -> tuple[int | 
 SKILL_COMMANDS = ("summary", "plan", "questions", "remember", "remind", "catchup")
 USAGE = {
     "remember": "Usage: /remember <fact>, or reply to a message with /remember.",
-    "remind": "Usage: /remind <when> <what>, e.g. /remind Saturday 5pm bring the grill",
+    "remind": "Usage: /remind <request>, e.g. /remind Saturday 5pm bring the grill, "
+              "or /remind move the grill reminder to 6pm",
 }
 
 
@@ -100,7 +101,7 @@ def command_request(name: str, args: list[str], *, tz, now: float,
     if name == "remind":
         if not text:
             return CommandRequest(usage=USAGE["remind"])
-        return CommandRequest("remind", f"They used /remind: set this reminder: {text}")
+        return CommandRequest("remind", f"Reminder request from /remind: {text}")
     if name == "catchup":
         if last_spoke_at is not None:
             since = last_spoke_at + 1

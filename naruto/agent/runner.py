@@ -22,7 +22,8 @@ import re
 from typing import Callable
 
 from naruto.agent.claims import check_note, missing_actions
-from naruto.agent.context import ContextBuilder, ImageInput
+from naruto.agent.context import ContextBuilder, ImageInput, Prompt
+from naruto.agent.references import REFERENCE_TOOL, MessageReference
 from naruto.agent.skills import Skill, get_skill
 from naruto.agent.text import (
     clean_model_output,
@@ -39,7 +40,7 @@ from naruto.agent.tools.base import LookupProgress, timed
 from naruto.agent.tools.group import POSTING_TOOLS
 from naruto.db.chats import Chat
 from naruto.db.messages import StoredMessage
-from naruto.llm import ChatResult, LLMError, RequestNotRun
+from naruto.llm import ChatResult, LLMError, RequestNotRun, ToolCall
 from naruto.model_queue import REFUSED_BUSY, RequestInfo
 from naruto.services import BotIdentity, Services
 
@@ -97,6 +98,7 @@ class RunOutcome:
     error: str | None = None
     actions: list[str] = field(default_factory=list)
     research_failed: bool = False  # a research lookup ran and found nothing
+    reference: MessageReference | None = None
 
 
 class AgentRunner:
@@ -180,6 +182,9 @@ class AgentRunner:
         checked = False
         posted = False  # the last request's posts ran
         next_stage = None  # reported when the next request starts
+        # Include the message index because the model may reuse a tool call ID.
+        # Only outputs awaiting their first request need tracking.
+        pending_headers: dict[tuple[int, str], tuple[tuple[int, int], ...]] = {}
 
         while True:
             state.model_requests += 1
@@ -187,13 +192,18 @@ class AgentRunner:
                 self._stage(request, next_stage)
                 next_stage = None
             try:
-                self._fit(request, skill, since, builder, messages, tools, state)
+                prompt = self._fit(request, skill, since, builder, messages, tools, state,
+                                   prompt, pending_headers)
                 result = await self._request(request.chat, messages, tools, reasoning, state)
             except LLMError as exc:
                 logger.error("Model request failed: %s", exc)
                 state.steps.append({"type": "model", "request": state.model_requests,
                                     "error": str(exc)})
                 return self._failed(state, exc, result=result, totals=totals)
+            state.exposed_source_ids.update(prompt.window_ids, prompt.request_ids)
+            for headers in pending_headers.values():
+                state.exposed_source_ids.update(row_id for row_id, _ in headers)
+            pending_headers.clear()
             self._add_totals(totals, result)
             state.steps.append(self._model_step(state.model_requests, result))
             self._save_progress(state)
@@ -220,6 +230,9 @@ class AgentRunner:
                 # for (the board, a poll) still runs: the group sees
                 # it, so the run may end without an answer.
                 posts = [call for call in calls if call.name in POSTING_TOOLS]
+                for call in calls:
+                    if call.name == REFERENCE_TOOL and REFERENCE_TOOL in allowed:
+                        self._replace_reference(state, call, "selection_discarded_at_request_limit")
                 if len(posts) < len(calls):
                     logger.info("Ignoring %s tool calls on the last allowed request.",
                                 len(calls) - len(posts))
@@ -241,6 +254,8 @@ class AgentRunner:
                     return self._finish(state, status="error", error=CHAT_DISABLED_ERROR,
                                         result=result, totals=totals)
                 elapsed = timed()
+                if call.name == REFERENCE_TOOL and REFERENCE_TOOL in allowed:
+                    self._replace_reference(state, call, "selection_rejected")
                 if switching and call.name != "use_skill":
                     content, failed = "Not run: handing over to another mode.", True
                 elif state.tool_calls >= max_tool_calls:
@@ -251,8 +266,10 @@ class AgentRunner:
                     if call.name in READING_TOOLS:
                         read = True
                         self._stage(request, "reading")
-                    content, failed = await self.registry.execute(call, context, allowed,
-                                                                  max_chars)
+                    tool_result = await self.registry.execute(call, context, allowed, max_chars)
+                    content, failed = tool_result.text, tool_result.failed
+                    if tool_result.row_headers:
+                        pending_headers[len(messages), call.id] = tool_result.row_headers
                 messages.append({"role": "tool", "tool_call_id": call.id, "content": content})
                 state.steps.append({"type": "tool", "id": call.id, "name": call.name,
                                     "arguments": call.arguments, "result": content,
@@ -272,6 +289,11 @@ class AgentRunner:
                 builder = ContextBuilder(services)
                 prompt, messages, allowed, tools, context = self._prepare(
                     request, skill, since, state, builder)
+                pending_headers.clear()
+                if REFERENCE_TOOL not in allowed and state.reference is not None:
+                    state.reference = (MessageReference(state.reference.mode, require_target=True,
+                                                        failure="selection_cleared_on_handoff")
+                                       if state.reference.require_target else None)
                 continue
             last_call = (state.model_requests + 1 >= state.max_model_requests
                          or state.tool_calls >= max_tool_calls)
@@ -288,7 +310,8 @@ class AgentRunner:
             logger.warning("The answer was internal JSON instead of a reply; asking again.")
             state.model_requests += 1
             try:
-                self._fit(request, skill, since, builder, messages, tools, state)
+                self._fit(request, skill, since, builder, messages, tools, state,
+                          prompt, pending_headers)
                 result = await self._request(request.chat, messages, tools, reasoning, state)
             except LLMError as exc:
                 logger.error("Model request failed: %s", exc)
@@ -298,6 +321,9 @@ class AgentRunner:
             step["purpose"] = "asked again: the previous answer was internal JSON"
             state.steps.append(step)
             self._save_progress(state)
+            for call in result.tool_calls:
+                if call.name == REFERENCE_TOOL and REFERENCE_TOOL in allowed:
+                    self._replace_reference(state, call, "selection_discarded_on_answer_retry")
             answer, removed = strip_internal_json(result.text)
         if removed is not None:
             logger.warning("Dropped internal JSON from the answer: %s", removed[:200])
@@ -329,7 +355,8 @@ class AgentRunner:
 
     def _fit(self, request: RunRequest, skill: Skill, since: int | None,
              builder: ContextBuilder, messages: list[dict], tools: list[dict],
-             state: RunState) -> None:
+             state: RunState, prompt: Prompt,
+             pending_headers: dict[tuple[int, str], tuple[tuple[int, int], ...]]) -> Prompt:
         """Keep the next request within the input budget, in place: rebuild
         the first three messages (system, context, current request) with
         room for the follow-up rounds, which drops the oldest recent
@@ -339,7 +366,7 @@ class AgentRunner:
         budget = settings["context.input_token_budget"]
         image_tokens = settings["media.estimated_image_tokens"]
         if estimate_request_tokens(messages, tools, image_tokens) <= budget:
-            return
+            return prompt
         dropped = shortened = 0
         if len(messages) > 3:
             follow_ups = estimate_request_tokens(messages[3:], tools, image_tokens)
@@ -352,14 +379,18 @@ class AgentRunner:
             messages[:3] = base
             dropped = prompt.dropped
         while estimate_request_tokens(messages, tools, image_tokens) > budget:
-            results = [m for m in messages if m.get("role") == "tool"
+            results = [(index, m) for index, m in enumerate(messages) if m.get("role") == "tool"
                        and len(m["content"]) > MIN_TOOL_RESULT_CHARS + len(SHORTENED_NOTE)]
             if not results:
                 break
-            longest = max(results, key=lambda m: len(m["content"]))
+            index, longest = max(results, key=lambda item: len(item[1]["content"]))
             text = longest["content"].removesuffix(SHORTENED_NOTE)
             keep = max(MIN_TOOL_RESULT_CHARS, len(text) // 2)
             longest["content"] = text[:keep] + SHORTENED_NOTE
+            key = index, longest["tool_call_id"]
+            if key in pending_headers:
+                pending_headers[key] = tuple((row, end) for row, end in pending_headers[key]
+                                             if end <= keep)
             shortened += 1
         total = estimate_request_tokens(messages, tools, image_tokens)
         state.steps.append({"type": "fit", "request": state.model_requests, "budget": budget,
@@ -372,6 +403,17 @@ class AgentRunner:
                 "size, tool result length).")
         logger.info("Fitted request %s to the input budget: dropped %s recent messages, "
                     "shortened tool results %s times.", state.model_requests, dropped, shortened)
+        return prompt
+
+    @staticmethod
+    def _replace_reference(state: RunState, call: ToolCall, failure: str) -> None:
+        # A rejected replacement must never reuse an older target. Malformed
+        # arguments cannot reliably tell us whether unattached delivery was allowed.
+        required = (call.error or str(call.arguments.get("require_target", False)).lower() != "false"
+                    or (state.reference is not None and state.reference.require_target))
+        mode = "link" if call.arguments.get("mode") == "link" else "reply"
+        state.reference = (MessageReference(mode, require_target=True, failure=failure)
+                           if required else None)
 
     async def _request(self, chat: Chat, messages: list[dict], tools: list[dict], reasoning,
                        state: RunState) -> ChatResult:
@@ -469,6 +511,8 @@ class AgentRunner:
             usage = {k: v for k, v in totals.items() if k != "latency_ms" and v}
             fields.update(latency_ms=totals["latency_ms"], usage=usage or None)
         self.services.runs.update(state.run_id, **fields)
+        if status != "ok" or not text or fallback:
+            state.reference = None
         return RunOutcome(run_id=state.run_id, status=status, text=text, threaded=threaded,
                           fallback=fallback, error=error, actions=list(state.actions),
-                          research_failed=state.research_failed)
+                          research_failed=state.research_failed, reference=state.reference)

@@ -96,7 +96,7 @@ GROUP_COMMANDS = [
     BotCommand("questions", "List the open questions (kept on the board)"),
     BotCommand("board", "Show the board of plans, decisions and open questions"),
     BotCommand("remember", "Remember something: /remember Sam is vegetarian"),
-    BotCommand("remind", "Set a reminder: /remind Saturday 5pm bring the grill"),
+    BotCommand("remind", "Set, change or cancel a reminder"),
     BotCommand("group_info", "Show who I know in this chat"),
     BotCommand("alias", "Give someone a nickname: /alias @user name"),
     BotCommand("removealias", "Remove a nickname: /removealias @user name"),

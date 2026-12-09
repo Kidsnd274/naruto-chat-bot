@@ -6,13 +6,14 @@ error the model can react to (for example by fixing its arguments).
 """
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import logging
 import math
 import re
 import time
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Protocol
 
+from naruto.agent.references import MessageReference
 from naruto.llm import ToolCall
 
 if TYPE_CHECKING:
@@ -42,6 +43,8 @@ class RunState:
     deadline: float | None = None  # the run's deadline, in event loop time
     research_calls: int = 0  # research_web lookups sent (one per run)
     research_failed: bool = False  # a lookup was sent and found nothing
+    exposed_source_ids: set[int] = field(default_factory=set)
+    reference: MessageReference | None = None
 
     @property
     def model_requests_left(self) -> int:
@@ -83,7 +86,15 @@ class ToolContext:
             self.record_sent(sent.chat_id, sent)
 
 
-Handler = Callable[[ToolContext, dict], Awaitable[str]]
+@dataclass(frozen=True)
+class ToolResult:
+    text: str
+    # (row ID, end of its application-generated header) in the original text.
+    row_headers: tuple[tuple[int, int], ...] = ()
+    failed: bool = False
+
+
+Handler = Callable[[ToolContext, dict], Awaitable[str | ToolResult]]
 
 
 @dataclass(frozen=True)
@@ -98,6 +109,7 @@ class Tool:
     describe: Callable[[Any], str] | None = None
 
     prepare_arguments: Callable[[dict], dict] | None = None
+    literal_strings: tuple[str, ...] = ()
 
     def schema(self, settings=None) -> dict:
         description = (self.describe(settings) if self.describe is not None
@@ -113,15 +125,18 @@ def params(properties: dict, required: tuple[str, ...] = ()) -> dict:
 
 # ------------------------------------------------------------- validation
 
-def _coerce(value: Any, spec: dict, where: str) -> Any:
+def _coerce(value: Any, spec: dict, where: str, *, literal: bool = False) -> Any:
     kind = spec.get("type")
     if kind == "string":
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if not literal and isinstance(value, (int, float)) and not isinstance(value, bool):
             value = str(value)
         if not isinstance(value, str):
             raise ToolError(f"{where} must be a string.")
-        value = value.strip()
+        if not literal:
+            value = value.strip()
         if spec.get("maxLength") and len(value) > spec["maxLength"]:
+            if literal:
+                raise ToolError(f"{where} allows at most {spec['maxLength']} characters.")
             value = value[: spec["maxLength"]]
     elif kind == "integer":
         if isinstance(value, str):
@@ -162,7 +177,7 @@ def _coerce(value: Any, spec: dict, where: str) -> Any:
     return value
 
 
-def _check_object(value: dict, spec: dict, where: str) -> dict:
+def _check_object(value: dict, spec: dict, where: str, literal_strings: tuple[str, ...] = ()) -> dict:
     properties = spec.get("properties") or {}
     result = {}
     for name in spec.get("required") or ():
@@ -171,14 +186,15 @@ def _check_object(value: dict, spec: dict, where: str) -> dict:
     for name, item in value.items():
         if name not in properties or item is None:
             continue  # unknown or empty optional arguments are ignored
-        result[name] = _coerce(item, properties[name], f"{where}.{name}" if where else name)
+        result[name] = _coerce(item, properties[name], f"{where}.{name}" if where else name,
+                               literal=name in literal_strings)
     return result
 
 
 def validate_arguments(tool: Tool, arguments: dict) -> dict:
     if tool.prepare_arguments is not None:
         arguments = tool.prepare_arguments(arguments)
-    return _check_object(arguments, tool.parameters, "")
+    return _check_object(arguments, tool.parameters, "", tool.literal_strings)
 
 
 # ---------------------------------------------------------------- registry
@@ -197,29 +213,40 @@ class ToolRegistry:
                 and (tool.offered is None or tool.offered(services, settings))]
 
     async def execute(self, call: ToolCall, context: ToolContext, allowed: list[str],
-                      max_chars: int) -> tuple[str, bool]:
-        """Run one call. Returns (text for the model, failed)."""
+                      max_chars: int) -> ToolResult:
+        """Run one call and retain source headers that survive truncation."""
         tool = self.tools.get(call.name)
         if tool is None or call.name not in allowed:
-            return (f"Unknown tool {call.name!r}. Available tools: {', '.join(allowed)}.", True)
+            return ToolResult(f"Unknown tool {call.name!r}. Available tools: {', '.join(allowed)}.",
+                              failed=True)
         if call.error:
-            return f"Invalid arguments: {call.error} Call the tool again with a JSON object.", True
+            return ToolResult(f"Invalid arguments: {call.error} Call again with a JSON object.",
+                              failed=True)
         try:
             arguments = validate_arguments(tool, call.arguments)
             result = await tool.handler(context, arguments)
         except ToolError as exc:
-            return f"Error: {exc}", True
+            return ToolResult(f"Error: {exc}", failed=True)
         except Exception as exc:
             logger.exception("Tool %s failed", call.name)
-            return f"Error: the tool failed ({type(exc).__name__}).", True
-        return truncate_result(result, max_chars), False
+            return ToolResult(f"Error: the tool failed ({type(exc).__name__}).", failed=True)
+        if isinstance(result, str):
+            return ToolResult(truncate_result(result, max_chars))
+        prefix = _result_prefix(result.text, max_chars)
+        return replace(result, text=truncate_result(result.text, max_chars),
+                       row_headers=tuple((row, end) for row, end in result.row_headers
+                                         if end <= len(prefix)))
+
+
+def _result_prefix(text: str, max_chars: int) -> str:
+    return text if len(text) <= max_chars else text[:max(0, max_chars - 60)].rstrip()
 
 
 def truncate_result(text: str, max_chars: int) -> str:
     text = text or "(no result)"
     if len(text) <= max_chars:
         return text
-    return text[: max_chars - 60].rstrip() + "\n… (shortened: ask for less to see more)"
+    return _result_prefix(text, max_chars) + "\n… (shortened: ask for less to see more)"
 
 
 def timed() -> Callable[[], int]:

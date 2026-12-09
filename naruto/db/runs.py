@@ -100,6 +100,17 @@ class AgentRunRepository:
         row = self.db.query_one("SELECT * FROM agent_runs WHERE id = ?", (run_id,))
         return AgentRun.from_row(row) if row else None
 
+    def record_delivery(self, run_id: int, step: dict, *, error: str | None = None) -> None:
+        with self.db.transaction():
+            row = self.db.query_one("SELECT steps FROM agent_runs WHERE id = ?", (run_id,))
+            if row is None:
+                return
+            steps = json.loads(row["steps"]) if row["steps"] else []
+            fields = dict(steps=[*steps, step], reply_message_ids=step["delivered_ids"])
+            if error is not None:
+                fields["error"] = error
+            self.update(run_id, **fields)
+
     def recent(self, *, chat_id: int | None = None, status: str | None = None,
                offset: int = 0, limit: int = 50) -> tuple[list[AgentRun], int]:
         where, params = [], []

@@ -10,6 +10,7 @@ Commands pick a skill directly; for a free-form mention the default skill
 
 from dataclasses import dataclass
 
+from naruto.agent.references import REFERENCE_TOOL
 
 @dataclass(frozen=True)
 class Skill:
@@ -23,7 +24,7 @@ READ = ("search_chat", "get_messages_around")
 
 SKILLS: dict[str, Skill] = {skill.name: skill for skill in (
     Skill("banter", "Banter", READ + (
-        "search_history_summaries", "search_memory", "remember", "forget", "describe_image",
+        REFERENCE_TOOL, "search_history_summaries", "search_memory", "remember", "forget", "describe_image",
         "set_reminder", "cancel_reminder", "create_poll", "pin_message", "unpin_message",
         "update_board", "delete_messages", "research_web", "use_skill")),
     Skill("summarize", "Summarize", READ + (

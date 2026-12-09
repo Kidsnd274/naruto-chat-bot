@@ -34,6 +34,8 @@ class NewMessage:
     forwarded_from: str | None = None
     reply_to_message_id: int | None = None
     reply_to_snippet: str | None = None
+    is_topic_message: bool | None = None
+    text_entities: list[dict] | None = None
 
 
 @dataclass
@@ -62,12 +64,18 @@ class StoredMessage:
     reply_to_snippet: str | None
     created_at: int
     deleted_at: int | None = None  # the bot deleted it in Telegram
+    is_topic_message: bool | None = None
+    text_entities: list[dict] | None = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "StoredMessage":
         data = {name: row[name] for name in cls.__dataclass_fields__}
         data["from_bot"] = bool(data["from_bot"])
         data["media_meta"] = json.loads(data["media_meta"]) if data["media_meta"] else {}
+        if data["is_topic_message"] is not None:
+            data["is_topic_message"] = bool(data["is_topic_message"])
+        if data["text_entities"] is not None:
+            data["text_entities"] = json.loads(data["text_entities"])
         return cls(**data)
 
     @property
@@ -117,6 +125,9 @@ class MessageRepository:
                               if message.media_meta else None)
             elif name == "from_bot":
                 values.append(int(message.from_bot))
+            elif name == "text_entities":
+                values.append(json.dumps(message.text_entities, ensure_ascii=False)
+                              if message.text_entities is not None else None)
             else:
                 values.append(getattr(message, name))
         return tuple(values)
@@ -210,11 +221,16 @@ class MessageRepository:
         *,
         text: str,
         edit_date: int | None,
+        text_entities: list[dict] | None = None,
+        is_topic_message: bool | None = None,
     ) -> bool:
         cursor = self.db.execute(
-            "UPDATE messages SET text = ?, edit_date = ? "
+            "UPDATE messages SET text = ?, edit_date = ?, text_entities = ?, "
+            "is_topic_message = COALESCE(?, is_topic_message) "
             "WHERE source = 'live' AND origin_chat_id = ? AND message_id = ?",
-            (text, edit_date or self.db.now(), origin_chat_id, message_id),
+            (text, edit_date or self.db.now(),
+             json.dumps(text_entities, ensure_ascii=False) if text_entities is not None else None,
+             is_topic_message, origin_chat_id, message_id),
         )
         return cursor.rowcount > 0
 

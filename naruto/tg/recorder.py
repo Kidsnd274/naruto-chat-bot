@@ -8,7 +8,7 @@ from telegram.ext import ContextTypes
 
 from naruto.db.chats import Chat
 from naruto.services import Services
-from naruto.tg.content import ephemeral_message_id, media_of, sender_of, to_new_message
+from naruto.tg.content import ephemeral_message_id, media_of, sender_of, text_and_entities, to_new_message
 
 logger = logging.getLogger(__name__)
 
@@ -117,7 +117,8 @@ class Recorder:
         chat = self.services.chats.get(message.chat_id)
         if chat is None or not chat.enabled:
             return
-        text = message.text or message.caption or ""
+        text, entities = text_and_entities(message)
         edit_date = int(message.edit_date.timestamp()) if message.edit_date else None
         self.services.messages.apply_edit(message.chat_id, message.message_id,
-                                          text=text, edit_date=edit_date)
+                                          text=text, edit_date=edit_date, text_entities=entities,
+                                          is_topic_message=bool(message.is_topic_message))

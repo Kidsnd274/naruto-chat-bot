@@ -957,6 +957,10 @@ UPDATE plans SET status = 'cancelled', decided_at = CAST(strftime('%s', 'now') A
  WHERE status = 'proposed';
 """
 
+_V17_GROUP_RESET = """
+ALTER TABLE chats ADD COLUMN reset_version INTEGER NOT NULL DEFAULT 0;
+"""
+
 MIGRATIONS: list[str] = [
     _V1_FOUNDATIONS,
     _V2_AGENT_RUNS,
@@ -974,6 +978,7 @@ MIGRATIONS: list[str] = [
     _V14_BOARD_TITLE,
     _V15_DELETED_MESSAGES,
     _V16_NO_PLAN_CARDS,
+    _V17_GROUP_RESET,
 ]
 
 # Tables whose rows belong to one chat and move with it on a group upgrade.

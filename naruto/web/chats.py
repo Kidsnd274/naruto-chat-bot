@@ -7,9 +7,12 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse
 
 from naruto.db.chats import DISABLED, ENABLED, Chat
+from naruto.db.imports import ImportRepository, RUNNING
 from naruto.db.messages import IMPORT, LIVE
+from naruto.importer.service import ImportProblem
 from naruto.services import Services
 from naruto.web.auth import require_admin
+from naruto.web.board import unpin_board
 from naruto.web.templating import flash
 
 logger = logging.getLogger(__name__)
@@ -339,3 +342,69 @@ async def delete_messages(request: Request, chat_id: int):
                 deleted, scope, before if before is not None else "-", source or "all",
                 extra={"chat_id": chat.chat_id})
     return _back(chat.chat_id)
+
+
+@router.post("/chats/{chat_id}/reset")
+async def reset_group(request: Request, chat_id: int):
+    services = _services(request)
+    form = await request.form()
+    chat = _chat_or_404(services, chat_id)
+    if chat.type not in ("group", "supergroup"):
+        raise HTTPException(status_code=404, detail="Unknown group.")
+    if form.get("confirm") != "yes":
+        count = services.messages.count_for_delete(chat.chat_id)
+        return request.app.state.templates.TemplateResponse(request, "confirm.html", {
+            "title": f"Reset {chat.display_title}?",
+            "message": f"This permanently deletes {count} stored messages, imported files and "
+                       "records, summaries, the digest, memory notes, the board, plans, reminders, "
+                       "the group roster, reply traces and per-group settings. The bot stays in "
+                       "the group with its current approval status. Messages stay in Telegram "
+                       "and the bot will try to unpin its old board. Shared people and settings, "
+                       "application logs and saved Lab scenarios are kept.",
+            "action": f"/chats/{chat.chat_id}/reset",
+            "fields": {"confirm": "yes", "version": chat.reset_version},
+            "confirm_label": "Reset group",
+            "cancel": f"/chats/{chat.chat_id}",
+        })
+
+    if chat.chat_id != chat_id or form.get("version") != str(chat.reset_version):
+        flash(request, "Review the reset again. This confirmation is out of date.", "error")
+        return _back(chat.chat_id)
+    ids = [chat_id, *services.chats.aliases_for(chat_id)]
+    if any(services.history_locks[key].locked() or services.chat_busy(key) for key in ids):
+        flash(request, "The bot is still working in this group. Try the reset again "
+                       "when it finishes.", "error")
+        return _back(chat_id)
+
+    # There is no await between the checks above and deletion. An import can
+    # write from a worker thread, but its job holds the history lock while it does.
+    try:
+        if services.imports is not None:
+            services.imports.delete_chat_sources(chat_id)
+        elif any(record.file_path or record.status == RUNNING
+                 for record in ImportRepository(services.db).for_chat(chat_id)):
+            raise ImportProblem("The import service is unavailable. Try again when it is ready.")
+    except ImportProblem as exc:
+        flash(request, str(exc), "error")
+        return _back(chat_id)
+    except OSError:
+        logger.exception("Couldn't remove an upload during group reset",
+                         extra={"chat_id": chat_id})
+        flash(request, "An import file couldn't be removed. Check Logs and try the reset again.",
+              "error")
+        return _back(chat_id)
+
+    board = services.boards.get(chat_id)
+    if not services.chats.reset(chat_id, version=chat.reset_version):
+        flash(request, "Review the reset again. This confirmation is out of date.", "error")
+        return _back(chat.chat_id)
+    if services.keeper is not None:
+        for key in ids:
+            services.keeper.discard_update(key)
+    logger.info("Group reset in the web admin", extra={"chat_id": chat_id})
+    if await unpin_board(services, board):
+        flash(request, f"Reset {chat.display_title}.")
+    else:
+        flash(request, f"Reset {chat.display_title}. Couldn't confirm that the old board "
+                       "was unpinned in Telegram.", "warn")
+    return _back(chat_id)

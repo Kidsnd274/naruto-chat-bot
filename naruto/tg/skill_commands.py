@@ -231,17 +231,17 @@ class SkillCommands:
                                   sender_name=sender.name, sender_username=sender.username,
                                   now=now)
         async with self.responder.chat_lock(chat.chat_id):
-            chat = self.responder.enabled_chat(chat.chat_id)
-            if chat is None:
-                return  # disabled while this waited its turn
-            outcome = await self.responder.run(context.bot, chat, message, trigger, bot,
+            current = self.responder.enabled_chat(chat.chat_id)
+            if current is None or current.reset_version != chat.reset_version:
+                return
+            outcome = await self.responder.run(context.bot, current, message, trigger, bot,
                                                skill=request.skill, since=request.since,
                                                note=request.note, show_typing=False)
-        if not self.responder.still_enabled(chat, outcome):
-            return
-        text = outcome.text or ("Nothing much happened since you last spoke."
-                                if outcome.status in ("ok", "empty") else FAILURE_TEXT)
-        await self._deliver_privately(context.bot, chat, message, user, text)
+            if not self.responder.still_enabled(current, outcome):
+                return
+            text = outcome.text or ("Nothing much happened since you last spoke."
+                                    if outcome.status in ("ok", "empty") else FAILURE_TEXT)
+            await self._deliver_privately(context.bot, current, message, user, text)
 
     async def _deliver_privately(self, telegram, chat: Chat, message, user, text: str) -> None:
         """Ephemeral in the group; else a DM; else a normal reply in the group."""

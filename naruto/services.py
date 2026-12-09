@@ -2,7 +2,8 @@
 background jobs. Everything runs in one process on one asyncio loop."""
 
 import asyncio
-from collections import defaultdict
+from collections import Counter, defaultdict
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, tzinfo
 import time
@@ -90,6 +91,9 @@ class Services:
     research: "ResearchClient | None" = None
     # One history job (an import's stages, a live month) per chat at a time.
     history_locks: defaultdict = field(default_factory=lambda: defaultdict(asyncio.Lock))
+    reply_locks: defaultdict[int, asyncio.Lock] = field(
+        default_factory=lambda: defaultdict(asyncio.Lock))
+    _chat_work: Counter[int] = field(default_factory=Counter)
 
     @classmethod
     def create(cls, bootstrap: Bootstrap, db: Database, seed: SeedData | None = None) -> "Services":
@@ -122,6 +126,21 @@ class Services:
         if name:
             return ZoneInfo(name)
         return datetime.now().astimezone().tzinfo
+
+    @contextmanager
+    def chat_work(self, chat_id: int):
+        """Track work that can write chat data after an await, for group reset."""
+        self._chat_work[chat_id] += 1
+        try:
+            yield
+        finally:
+            self._chat_work[chat_id] -= 1
+            if not self._chat_work[chat_id]:
+                del self._chat_work[chat_id]
+
+    def chat_busy(self, chat_id: int) -> bool:
+        lock = self.reply_locks.get(chat_id)
+        return self._chat_work[chat_id] > 0 or (lock is not None and lock.locked())
 
     def time(self) -> float:
         """The current Unix time. The wall clock, except in a prompt-lab

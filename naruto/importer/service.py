@@ -903,6 +903,16 @@ class ImportService:
         self._delete_file(import_id)
         self.repo.update(import_id, status=DISCARDED, finished_at=now_ts())
 
+    def delete_chat_sources(self, chat_id: int) -> None:
+        """Remove uploads and date indexes before deleting their import records."""
+        records = self.repo.for_chat(chat_id)
+        if any(record.status == RUNNING or record.id in self._tasks for record in records):
+            raise ImportProblem("An import of this group is still running. Let it finish "
+                                "or pause it, then try the reset again.")
+        for record in records:
+            if record.file_path:
+                self._delete_file(record.id, path=record.file_path)
+
     def _delete_file(self, import_id: int, *, path: str | None = None) -> None:
         if path is None:
             record = self.repo.get(import_id)

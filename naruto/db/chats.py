@@ -42,6 +42,7 @@ class Chat:
     status_changed_at: int | None
     last_activity_at: int | None
     recording_since: int | None = None  # when live recording started (imports stop here)
+    reset_version: int = 0
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "Chat":
@@ -217,6 +218,22 @@ class ChatRepository:
         """The owner's correction of when live recording began."""
         self._update(self.resolve(chat_id), recording_since=ts)
 
+    def reset(self, chat_id: int, *, version: int) -> bool:
+        """Clear the group's local state. Keep its identity and access in Telegram."""
+        now = self.db.now()
+        with self.db.transaction():
+            updated = self.db.execute(
+                "UPDATE chats SET reset_version = reset_version + 1, last_activity_at = NULL, "
+                "recording_since = CASE WHEN status = 'enabled' THEN ? END, updated_at = ? "
+                "WHERE chat_id = ? AND reset_version = ?",
+                (now, now, chat_id, version),
+            )
+            if not updated.rowcount:
+                return False
+            for table in CHAT_SCOPED_TABLES:
+                self.db.execute(f"DELETE FROM {table} WHERE chat_id = ?", (chat_id,))
+        return True
+
     def set_membership(
         self,
         chat_id: int,
@@ -298,6 +315,7 @@ class ChatRepository:
                     recording_since=min((ts for ts in (old.recording_since,
                                                        new.recording_since) if ts is not None),
                                         default=None),
+                    reset_version=max(old.reset_version, new.reset_version),
                 )
                 self.db.execute("DELETE FROM chats WHERE chat_id = ?", (old_chat_id,))
             for table in CHAT_SCOPED_TABLES:

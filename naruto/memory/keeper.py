@@ -57,6 +57,9 @@ class MemoryKeeper:
         """Update this chat's digest at the next check, whatever the counts."""
         self._requested.add(chat_id)
 
+    def discard_update(self, chat_id: int) -> None:
+        self._requested.discard(chat_id)
+
     def _identity(self) -> BotIdentity:
         return self.services.status.bot or BotIdentity(id=0, username="", name="Naruto")
 
@@ -178,8 +181,9 @@ class MemoryKeeper:
         """Read the next batch of unread messages (or ``messages``) into the
         digest and notes. Returns the new digest text, or None on failure.
         Updates of one chat never overlap."""
-        async with self._locks[chat.chat_id]:
-            return await self._update(chat, messages, actor)
+        with self.services.chat_work(chat.chat_id):
+            async with self._locks[chat.chat_id]:
+                return await self._update(chat, messages, actor)
 
     async def _update(self, chat: Chat, messages: list[StoredMessage] | None,
                       actor: str | None) -> str | None:

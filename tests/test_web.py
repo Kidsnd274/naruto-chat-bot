@@ -339,6 +339,114 @@ async def test_messages_cant_be_deleted_while_an_import_or_summary_runs(admin, c
     assert services.messages.count(CHAT) == 0
 
 
+def test_reset_group_clears_chat_state_and_preserves_other_groups(admin, chat, services, tmp_path):
+    from fakes import FakeBot, group, message as telegram_message
+    from naruto.db.messages import IMPORT
+    from naruto.db.migrations import CHAT_SCOPED_TABLES
+    from naruto.importer.service import ImportService, dates_path
+    from naruto.model_queue import RequestInfo
+    from naruto.tg.recorder import Recorder
+
+    old_id, group_id, other_id = CHAT, -1004001, -4002
+    services.chats.set_status(old_id, "enabled")
+    services.chats.migrate(old_id, group_id)
+    services.chats.upsert_seen(other_id, title="Other group")
+    services.members.upsert_live(other_id, 7, "Alice", "alice")
+    services.members.add_alias(other_id, 7, "Grillmaster")
+    services.messages.insert_live(NewMessage(
+        chat_id=other_id, origin_chat_id=other_id, source=LIVE, message_id=1, sender_id=7,
+        sender_name="Alice", date=T1, text="other group bbq"))
+    clear = admin.post(f"/chats/{group_id}/delete-messages", {"scope": "all"})
+    assert clear.status_code == 200 and "Delete 3 messages?" in clear.text
+
+    services.imports = ImportService(services, tmp_path)
+    upload = tmp_path / "export.json"
+    upload.write_text("{}")
+    index = dates_path(str(upload))
+    index.touch()
+    imported = services.imports.repo.create(file_name=upload.name, file_path=str(upload), file_size=2)
+    services.imports.repo.update(imported.id, status="paused", chat_id=group_id)
+    services.messages.insert_imported([NewMessage(
+        chat_id=group_id, origin_chat_id=old_id, source=IMPORT, message_id=99, sender_id=7,
+        sender_name="Alice", date=T1 - 86400, text="imported bbq", import_id=imported.id)])
+    message = services.messages.get_live(old_id, 1)
+    services.messages.save_description(message, "a grill", model=None)
+    note = services.notes.add(group_id, "Bring the grill", created_by="owner", actor="t")
+    services.notes.set_locked(note.id, True, actor="t")
+    services.digests.save(group_id, "BBQ is planned", actor="t", last=message)
+    period = services.history.add_period(
+        chat_id=group_id, source="live", import_id=None, grouping="month", timezone="UTC",
+        period_start=T1, period_end=T1 + 30 * 86400, message_count=1, fingerprint=None)
+    summary = services.history.add(
+        chat_id=group_id, status="active", source="live", grouping="month", timezone="UTC",
+        period_start=period.period_start, period_end=period.period_end, first_message_at=T1,
+        last_message_at=T1, message_count=1, import_id=None, period_id=period.id, fingerprint="",
+        text="Original summary", limitations=[], actor="t")
+    services.history.edit(summary.id, "Edited summary", actor="t")
+    run_id = services.runs.start(chat_id=group_id, skill="banter")
+    services.runs.update(run_id, status="ok", response="Stored answer")
+    services.requests.queued(RequestInfo(task="reply", chat_id=group_id, run_id=run_id),
+                             "foreground", T1)
+    services.boards.set_section(group_id, "plans", ["BBQ"], actor="t")
+    services.boards.set_message(group_id, message_id=88, message_chat_id=old_id,
+                               format="html", pinned=True)
+    services.plans.create(group_id, "BBQ", [], run_id=None, proposed_for_user_id=None)
+    services.reminders.create(group_id, "Bring the grill", T1, created_by="t")
+    services.settings.set_for_chat(group_id, "context.recent_window", 25, actor="t")
+    services.telegram = bot = FakeBot()
+
+    path = f"/chats/{group_id}/reset"
+    page = admin.client.get(f"/chats/{group_id}")
+    assert "Clear all messages…" in page.text and "Reset group…" in page.text
+    preview = admin.post(path)
+    assert preview.status_code == 200 and "Reset BBQ crew?" in preview.text
+    assert "4 stored messages" in preview.text
+    form = {"confirm": "yes", "version": hidden(preview.text, "version")}
+    assert admin.client.post(path, data=form).status_code == 403
+    for table in CHAT_SCOPED_TABLES:
+        assert services.db.scalar(f"SELECT COUNT(*) FROM {table} WHERE chat_id = ?", (group_id,))
+    assert upload.exists() and index.exists() and not bot.unpins
+
+    done = admin.post(path, form)
+    assert done.status_code == 303 and done.headers["location"] == f"/chats/{group_id}"
+    for table in CHAT_SCOPED_TABLES:
+        assert services.db.scalar(f"SELECT COUNT(*) FROM {table} WHERE chat_id = ?", (group_id,)) == 0
+    assert services.messages.search(group_id, "bbq") == []
+    assert not upload.exists() and not index.exists()
+    assert bot.unpins == [(old_id, 88)] and bot.deleted == []
+    reset = services.chats.get(old_id)
+    assert reset.chat_id == group_id and reset.enabled and reset.last_activity_at is None
+    assert reset.recording_since is not None and reset.reset_version == 1
+    assert services.messages.count(other_id) == 1
+    assert services.members.list(other_id)[0].aliases == ["Grillmaster"]
+
+    Recorder(services).record(reset, telegram_message(100, "Fresh start", chat=group(group_id)))
+    admin.post(path, form)  # a retried confirmation must leave newly recorded messages alone
+    assert services.messages.count(group_id) == 1
+    assert "confirmation is out of date" in admin.client.get(f"/chats/{group_id}").text
+
+
+def test_group_reset_waits_for_work_in_the_group(admin, chat, services, tmp_path):
+    from naruto.importer.service import ImportService
+
+    services.imports = ImportService(services, tmp_path)
+    record = services.imports.repo.create(file_name="export.json", file_path="/unused", file_size=2)
+    services.imports.repo.update(record.id, status="running", chat_id=CHAT)
+    path = f"/chats/{CHAT}/reset"
+    form = {"confirm": "yes", "version": hidden(admin.post(path).text, "version")}
+    assert admin.post(path, form).status_code == 303
+    assert services.messages.count(CHAT) == 3
+    assert "An import of this group is still running" in admin.client.get(f"/chats/{CHAT}").text
+
+    services.imports.repo.update(record.id, status="partial", file_path=None)
+    with services.chat_work(CHAT):
+        assert admin.post(path, form).status_code == 303
+        assert services.messages.count(CHAT) == 3
+        assert "still working in this group" in admin.client.get(f"/chats/{CHAT}").text
+    assert admin.post(path, form).status_code == 303
+    assert services.messages.count(CHAT) == 0
+
+
 # ---------------------------------------------------------------- settings
 
 def test_settings_page_lists_sections_and_drift(admin, services):

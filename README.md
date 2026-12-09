@@ -151,6 +151,8 @@ Summaries keep the model busy in the background (replies to people go first; see
 
 Live and imported messages are kept until you delete them; nothing deletes them on a timer. Each reply still reads only a bounded recent window (Context settings), the digest and some notes, and older messages and summaries are looked up on demand, so a long history doesn't make requests bigger. To delete stored messages, use **Delete data** on the chat's page: messages older than N days (N × 24 hours before you review the deletion), from before a date, or all of them, live, imported or both. You see how many messages match before anything is deleted. This deletes the bot's copies, not the messages in Telegram. Summaries, the digest and memory notes made from them stay (history summaries of those dates note that their messages were deleted); delete those separately if needed. Deletion is refused while an import of the group is running or paused, or while a history summary is being written.
 
+**Reset group** under **Delete data** clears the group's stored messages, imports, summaries, memory, board, reminders, roster, reply traces and settings together. The bot keeps its membership and approval status, and an enabled group starts recording fresh messages. Telegram messages, shared people and settings, logs and saved Lab scenarios are kept. The bot attempts to unpin its old board.
+
 Logs, agent runs, lab runs, the queue's request history and finished reminders are cleaned up after Settings → Cleanup.
 
 ### Model server notes

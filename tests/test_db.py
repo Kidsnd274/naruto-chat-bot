@@ -51,18 +51,22 @@ def test_migrations_set_user_version_and_are_idempotent(db):
     assert db.schema_version == len(MIGRATIONS)
 
 
-def test_open_plan_proposals_are_closed_when_plan_cards_go(db):
+def test_open_plan_proposals_are_closed_when_plan_cards_go(tmp_path):
     """Migration 16: plans are kept on the board now."""
+    from naruto.db.database import Database
     from naruto.db.plans import PlanRepository
+    db = Database(str(tmp_path / "v15.db"))
+    for version, script in enumerate(MIGRATIONS[:15], start=1):
+        db._conn.executescript(f"BEGIN; {script} PRAGMA user_version = {version}; COMMIT;")
     plans = PlanRepository(db)
     open_plan = plans.create(BASIC, "BBQ", ["Sat"], run_id=None, proposed_for_user_id=None)
     confirmed = plans.create(BASIC, "Dinner", [], run_id=None, proposed_for_user_id=None)
     plans.decide(confirmed.id, "confirmed", user_id=7, name="Alice")
-    db.execute("PRAGMA user_version = 15")
     db.migrate()
     assert plans.get(open_plan.id).status == "cancelled"
     assert plans.get(open_plan.id).decided_by_name == "plan cards removed"
     assert plans.get(confirmed.id).decided_by_name == "Alice"  # history is kept
+    db.close()
 
 
 def test_meta_round_trip(db):

@@ -173,6 +173,10 @@ class BoardPublisher:
         """Show the current board in the chat. Edits the existing board
         message when possible; otherwise sends a new one and pins it.
         Returns a short description of what happened."""
+        with self.services.chat_work(chat.chat_id):
+            return await self._publish(telegram, chat, fresh=fresh)
+
+    async def _publish(self, telegram, chat: Chat, *, fresh: bool) -> str:
         boards = self.services.boards
         board = boards.get(chat.chat_id)
         settings = self.services.settings.for_chat(chat.chat_id)

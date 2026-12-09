@@ -7,7 +7,6 @@ the model server through the LLM client's queue.
 """
 
 import asyncio
-from collections import defaultdict
 import logging
 
 from telegram import Message, Update
@@ -57,7 +56,6 @@ class Responder:
         self.services = services
         self.recorder = recorder
         self.clock = clock  # for progress messages (tests move it by hand)
-        self._chat_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 
     async def on_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         message = update.message
@@ -81,12 +79,14 @@ class Responder:
                       trigger: StoredMessage, bot: BotIdentity, *, skill: str = "banter",
                       since: int | None = None, note: str | None = None,
                       force_reply: bool = False) -> None:
-        async with self._chat_locks[chat.chat_id]:
-            # The chat may have been disabled while this waited its turn.
+        async with self.chat_lock(chat.chat_id):
+            # The chat may have been disabled or reset while this waited.
             current = self.enabled_chat(chat.chat_id)
             if current is None:
                 logger.info("Not answering message %s: the chat was disabled meanwhile.",
                             message.message_id)
+                return
+            if current.reset_version != chat.reset_version:
                 return
             progress = Progress(
                 self.services, telegram_bot, message.chat_id, message.message_id or None,
@@ -168,7 +168,7 @@ class Responder:
             return await runner.run(request)
 
     def chat_lock(self, chat_id: int) -> asyncio.Lock:
-        return self._chat_locks[chat_id]
+        return self.services.reply_locks[chat_id]
 
     async def deliver(self, telegram_bot, chat: Chat, message: Message,
                       outcome: RunOutcome, *, progress: Progress | None = None) -> list[Message]:

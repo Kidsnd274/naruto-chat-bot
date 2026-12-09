@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import RedirectResponse
 from telegram.error import TelegramError
 
-from naruto.db.board import SECTIONS, BoardFull, BoardItem, format_lines, parse_lines
+from naruto.db.board import SECTIONS, Board, BoardFull, BoardItem, format_lines, parse_lines
 from naruto.db.chats import Chat
 from naruto.db.members import match_members
 from naruto.services import Services
@@ -51,6 +51,21 @@ def _with_people(services: Services, chat: Chat, items: list[BoardItem]) -> list
 
 def _back(chat: Chat) -> RedirectResponse:
     return RedirectResponse(f"/chats/{chat.chat_id}#board", status_code=303)
+
+
+async def unpin_board(services: Services, board: Board) -> bool:
+    if not (board.pinned and board.message_id):
+        return True
+    if services.telegram is None or board.message_chat_id is None:
+        return False
+    try:
+        await services.telegram.unpin_chat_message(board.message_chat_id,
+                                                   message_id=board.message_id)
+    except TelegramError as exc:
+        logger.info("Couldn't unpin the old board: %s", exc,
+                    extra={"chat_id": board.chat_id})
+        return False
+    return True
 
 
 async def _publish(request: Request, services: Services, chat: Chat, *, fresh: bool) -> None:
@@ -115,13 +130,8 @@ async def clear_board(request: Request, chat_id: int):
             "cancel": f"/chats/{chat.chat_id}#board",
         })
     board = services.boards.get(chat.chat_id)
-    if board.message_id and board.pinned and services.telegram is not None:
-        try:
-            await services.telegram.unpin_chat_message(board.message_chat_id,
-                                                       message_id=board.message_id)
-        except TelegramError as exc:
-            logger.info("Couldn't unpin the old board: %s", exc, extra={"chat_id": chat.chat_id})
     services.boards.clear(chat.chat_id)
+    await unpin_board(services, board)
     logger.info("Board cleared in the web admin", extra={"chat_id": chat.chat_id})
     flash(request, "Board cleared.")
     return _back(chat)

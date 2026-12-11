@@ -96,7 +96,7 @@ What it can do when asked, besides chatting:
 - **Deleting its own messages** ("delete that" in reply to one, "delete your unnecessary messages"). Only messages the bot sent in the last 48 hours (Telegram's limit), never anyone else's and never the pinned board, whatever rights it has. Its copies stay in the stored history, marked deleted, but replies no longer read them.
 - **Memory:** "remember that Sam is vegetarian", "forget that", "what do you remember about me?". It also keeps durable facts on its own, when someone mentions one while talking to it and while it updates the digest (Settings → Memory → Automatic notes), and never keeps health, money or relationship details unless asked to.
 - **Reminders** ("remind us Saturday at 5pm to bring the grill", "remind me in 20 minutes…"), posted in the group when due. If Telegram is briefly unreachable, it tries again.
-- **Older images:** "what was in the photo Bob sent this morning?" It downloads the image on demand, describes it once and keeps the description (never the image).
+- **Older images:** "what was in the photo Bob sent this morning?" It downloads the image on demand and keeps the description (never the image). It can reopen the same photo if a follow-up asks for a detail missing from the description.
 
 Commands (each goes straight to a focused skill):
 

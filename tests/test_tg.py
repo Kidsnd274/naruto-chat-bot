@@ -1,11 +1,14 @@
 """Telegram layer: extraction, recording, chat approval, commands, replies."""
 
 import asyncio
+import base64
+from io import BytesIO
 import time
 from types import SimpleNamespace
 import warnings
 
 import pytest
+from PIL import Image
 from telegram import (
     Chat,
     ChatMemberMember,
@@ -804,6 +807,55 @@ async def test_images_are_downloaded_on_demand(services, wired, bot, monkeypatch
     services.settings.set("media.enabled", False, actor="test")
     await run_message(wired, bot, message(12, "@naruto_bot and this?", reply_to=photo))
     assert isinstance(llm.calls[-1]["messages"][-1]["content"], str)
+
+
+@pytest.mark.parametrize("cached", [False, True])
+async def test_quoted_photo_uses_exact_attachment_even_when_refreshing_cache(
+        services, wired, bot, monkeypatch, cached):
+    enable(services)
+    files = {}
+    downloads = []
+    for color in ("blue", "red"):
+        buffer = BytesIO()
+        Image.new("RGB", (64, 64), color).save(buffer, format="PNG")
+        files[color] = buffer.getvalue()
+
+    async def get_file(file_id):
+        downloads.append(file_id)
+
+        async def download_to_memory(out):
+            out.write(files[file_id])
+
+        return SimpleNamespace(download_to_memory=download_to_memory)
+
+    monkeypatch.setattr(bot, "get_file", get_file, raising=False)
+    original = message(10, None, photo=[PhotoSize("blue", "blue-u", 64, 64)])
+    await run_message(wired, bot, original)
+    await run_message(wired, bot, message(
+        11, None, offset=1, photo=[PhotoSize("red", "red-u", 64, 64)]))
+    source = services.messages.get_live(GROUP_ID, 10)
+    decoy = services.messages.get_live(GROUP_ID, 11)
+
+    script = ["A blue square.", "Blue."]
+    if cached:
+        assert services.messages.save_description(source, "A square.", "old-vision")
+        script.insert(0, [tool_call("describe_image", {"message_id": source.id, "refresh": True})])
+    llm = services.llm = ScriptedLLM(*script)
+    question = "@naruto_bot what color is this square?"
+    await run_message(wired, bot, message(12, question, offset=2, reply_to=original))
+
+    assert downloads == ["blue"]
+    vision = llm.calls[int(cached)]["messages"][-1]["content"]
+    assert question in vision[0]["text"]
+    assert base64.b64decode(vision[1]["image_url"]["url"].split(",", 1)[1]) == files["blue"]
+    reply = llm.calls[-1]["messages"]
+    if cached:
+        assert f"[Image from the replied-to message {source.id}] A square." in reply[2]["content"]
+        assert reply[-1]["content"] == f"Fresh inspection of image in message {source.id}: A blue square."
+    else:
+        assert f"[Image from the replied-to message {source.id}] A blue square." in reply[-1]["content"]
+    assert services.messages.descriptions([source.id, decoy.id]) == {source.id: "A blue square."}
+    assert bot.sent[-1]["text"] == "Blue."
 
 
 @pytest.mark.parametrize("stored_target", [False, True])

@@ -1,4 +1,4 @@
-"""Read a live image once and keep the description with its source message."""
+"""Read a live image and keep the description with its source message."""
 
 from naruto import media
 from naruto.agent.text import estimate_message_tokens
@@ -16,10 +16,11 @@ class _ImageUnavailable(ToolError):
         self.status_code = status_code
 
 
-async def read_image(ctx: ToolContext, message: StoredMessage, phrase: str = "") -> str:
+async def read_image(ctx: ToolContext, message: StoredMessage, phrase: str = "", *,
+                     refresh: bool = False) -> str:
     requests_before = ctx.state.model_requests
     try:
-        return await _read_image(ctx, message, phrase)
+        return await _read_image(ctx, message, phrase, refresh=refresh)
     except _ImageUnavailable as exc:
         step = {"type": "image", "vision_status": "unavailable", "source": message.id or None,
                 "source_message_id": message.message_id,
@@ -30,7 +31,7 @@ async def read_image(ctx: ToolContext, message: StoredMessage, phrase: str = "")
         raise
 
 
-async def _read_image(ctx: ToolContext, message: StoredMessage, phrase: str) -> str:
+async def _read_image(ctx: ToolContext, message: StoredMessage, phrase: str, *, refresh: bool) -> str:
     services = ctx.services
 
     def chat_still_enabled() -> bool:
@@ -55,9 +56,10 @@ async def _read_image(ctx: ToolContext, message: StoredMessage, phrase: str) -> 
             raise _ImageUnavailable("The photo changed or is no longer available.",
                                     "source_unavailable")
         message = current
-        cached = services.messages.descriptions([message.id]).get(message.id)
-        if cached:
-            return cached
+        if not refresh:
+            cached = services.messages.descriptions([message.id]).get(message.id)
+            if cached:
+                return cached
     if not message.media_kind:
         raise _ImageUnavailable(f"Message {message.id} has no image.", "unsupported_media")
     if not message.is_live:
@@ -152,8 +154,10 @@ async def describe_image(ctx: ToolContext, args: dict) -> str:
     message = message_in_chat(ctx, args["message_id"])
     if message.id not in ctx.state.exposed_source_ids:
         raise ToolError("Choose a photo shown in this conversation or a history result.")
-    description = await read_image(ctx, message, args.get("status_phrase", ""))
-    return f"Image in message {message.id}: {description}"
+    refresh = args.get("refresh", False)
+    description = await read_image(ctx, message, args.get("status_phrase", ""), refresh=refresh)
+    label = "Fresh inspection of image" if refresh else "Image"
+    return f"{label} in message {message.id}: {description}"
 
 
 def _optional_phrase(args: dict) -> dict:
@@ -165,10 +169,10 @@ def _optional_phrase(args: dict) -> dict:
 TOOLS = [
     Tool(
         "describe_image",
-        "Describe a photo, sticker, GIF or video frame by its shown message ID. "
-        "Direct photos already have descriptions or a status. "
-        "Ask for a resend if a saved description lacks a detail.",
+        "Describe a photo, sticker, GIF or video frame by its shown message ID.",
         params({"message_id": {"type": "integer", "description": "The [id] of the photo."},
+                "refresh": {"type": "boolean", "description": "Reopen the image if its saved "
+                            "description lacks a needed detail."},
                 "status_phrase": {"type": "string",
                                   "description": "One short playful plain-text phrase about "
                                   "looking at the photo, with no emoji or guesses."}},

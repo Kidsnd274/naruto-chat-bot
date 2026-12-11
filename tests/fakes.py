@@ -254,7 +254,7 @@ class ScriptedLLM:
         self.in_flight = self.waiting = 0
 
     async def chat(self, messages, *, reasoning=None, max_tokens=None, tools=None,
-                   stream=False, background=False, info=None):
+                   stream=False, background=False, info=None, image=False):
         self.calls.append({"messages": [dict(m) for m in messages], "reasoning": reasoning,
                            "tools": tools, "background": background, "info": info})
         item = self.script[min(len(self.calls) - 1, len(self.script) - 1)]

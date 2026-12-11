@@ -59,6 +59,20 @@ def test_old_evaluation_cases_still_load():
     assert scenarios["search-reply-to-older-message"].settings["context.recent_window"] == 2
 
 
+async def test_simulated_image_failure_uses_vision_status():
+    vision = next(s for s in load_scenarios(SCENARIOS) if s.id == "vision-describe")
+    result, llm = await run(vision, LLMError("endpoint unavailable", category="api_connection"),
+                            "I couldn't see the photo.")
+
+    assert result.outcome == "skipped"
+    turn = result.turns[0]
+    assert turn.run["steps"][0]["vision_status"] == "unavailable"
+    assert turn.run["steps"][0]["error"] == "api_connection"
+    assert [call["info"].task for call in llm.calls] == ["image", "reply"]
+    assert "data:image/png;base64," in str(llm.calls[0]["messages"])
+    assert "data:image/png;base64," not in str(turn.run)
+
+
 def test_dates_ids_and_follow_up_turns():
     s = scenario(
         messages=[{"from": "Alice", "from_id": 7, "text": "a"},

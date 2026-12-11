@@ -200,7 +200,8 @@ class LabExecutor:
     def _lab_llm(self, settings, attempt: "LabAttempt") -> LabLLM:
         running = self._attempts.get(attempt.id)
         client = LLMClient(settings, self.services.bootstrap.openai_api_key,
-                           queue=self.services.llm.queue)
+                           queue=self.services.llm.queue,
+                           image_api_key=self.services.bootstrap.image_api_key)
         return LabLLM(client, attempt_id=attempt.id,
                       still_wanted=lambda: not (running and running.cancelled)
                       and not self._stopping)

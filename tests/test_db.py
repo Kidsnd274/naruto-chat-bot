@@ -272,6 +272,29 @@ def test_edit_updates_text_and_search_index(messages):
     assert messages.get_live(BASIC, 1).edit_date == 2_000
 
 
+def test_description_save_checks_legacy_file_id(messages):
+    original = messages.insert_live(live(BASIC, 1, media_kind="photo", media_file_id="a"))
+    assert messages.save_description(original, "Original image", "vision-a")
+
+    assert messages.apply_edit(BASIC, 1, text="replacement", edit_date=2_000,
+                               media_kind="photo", media_file_id="b", media_meta={})
+    assert not messages.save_description(original, "Stale image", "vision-a")
+    assert messages.descriptions([original.id]) == {}
+
+
+def test_deleted_message_cannot_receive_description(messages):
+    stored = messages.insert_live(live(BASIC, 1, media_kind="photo", media_file_unique_id="a"))
+    messages.mark_deleted(stored.id)
+    assert not messages.save_description(stored, "Deleted image", "vision-a")
+    assert messages.descriptions([stored.id]) == {}
+
+    latest = messages.insert_live(live(BASIC, 2, media_kind="photo", media_file_unique_id="a"))
+    assert messages.save_description(latest, "Image before deletion", "vision-a")
+    messages.delete_for_chat(BASIC)
+    assert messages.descriptions([latest.id]) == {}
+    assert not messages.save_description(latest, "Image after deletion", "vision-a")
+
+
 def test_recent_window_moves_in_steps(messages):
     stored = [messages.insert_live(live(BASIC, i, f"m{i}", date=1_000 + i)) for i in range(1, 31)]
 

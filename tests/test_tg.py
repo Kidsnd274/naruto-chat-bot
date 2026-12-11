@@ -1,5 +1,6 @@
 """Telegram layer: extraction, recording, chat approval, commands, replies."""
 
+import asyncio
 import time
 from types import SimpleNamespace
 import warnings
@@ -14,6 +15,7 @@ from telegram import (
     Document,
     MessageEntity,
     MessageOriginUser,
+    PhotoSize,
     Sticker,
 )
 from telegram.error import BadRequest, ChatMigrated, Forbidden, RetryAfter, TimedOut
@@ -22,8 +24,10 @@ import fakes
 from fakes import (ALICE, BOB, BOT_ID, GROUP_ID, OWNER, OWNER_ID, FakeBot, ScriptedLLM,
                    context, message, tool_call, update)
 from naruto import markers
+from naruto.db import open_database
 from naruto.db.messages import IMPORT, NewMessage
 from naruto.llm import ChatResult, LLMError
+from naruto.services import Services
 from naruto.tg import own_messages
 from naruto.tg.access import ChatAccess, arrived_late, note_pin, rights_of
 from naruto.tg.board import BoardPublisher
@@ -183,6 +187,37 @@ async def test_edits_update_stored_text(services, wired, bot):
     await wired.recorder.on_edit(update(edited=edited), context(bot))
     stored = services.messages.get_live(GROUP_ID, 10)
     assert stored.text == "at 7" and stored.edit_date == fakes.T0 + 30
+
+
+async def test_photo_edit_updates_media_and_invalidates_replaced_description(services, wired, bot):
+    enable(services)
+    repo = services.messages
+    original = fakes.photo_message(10, "first caption")
+    await wired.recorder.on_message(update(original), context(bot))
+    observed = repo.get_live(GROUP_ID, 10)
+    assert repo.save_description(observed, "The first picture", "vision-a")
+
+    caption_edit = message(10, None, caption="second caption", edit_date=fakes.at(20),
+                           photo=[PhotoSize("rotated-id", "big-u", 1280, 853)])
+    await wired.recorder.on_edit(update(edited=caption_edit), context(bot))
+    edited = repo.get(observed.id)
+    assert (edited.text, edited.media_file_id) == ("second caption", "rotated-id")
+    assert repo.descriptions([observed.id]) == {observed.id: "The first picture"}
+    assert repo.save_description(observed, "The first picture, with detail", "vision-b")
+
+    replacement = message(10, None, caption="third caption", edit_date=fakes.at(30),
+                          photo=[PhotoSize("new-id", "new-u", 1024, 768)])
+    await wired.recorder.on_edit(update(edited=replacement), context(bot))
+    await wired.recorder.on_message(update(original), context(bot))  # duplicate delivery
+    await wired.recorder.on_edit(update(edited=caption_edit), context(bot))  # late delivery
+    edited = repo.get(observed.id)
+    assert (edited.text, edited.media_file_id, edited.media_file_unique_id) == (
+        "third caption", "new-id", "new-u")
+    assert edited.media_meta == {"width": 1024, "height": 768}
+    assert not repo.save_description(observed, "The old picture", "vision-a")
+    assert repo.descriptions([observed.id]) == {}
+    assert repo.save_description(edited, "The new picture", "vision-b")
+    assert repo.descriptions([observed.id]) == {observed.id: "The new picture"}
 
 
 async def test_group_upgrade_moves_everything(services, wired, bot):
@@ -746,24 +781,361 @@ async def test_images_are_downloaded_on_demand(services, wired, bot, monkeypatch
     services.llm = llm
     calls = []
 
-    async def fake_extract(msg, max_bytes):
-        calls.append((msg.message_id, max_bytes))
-        return [{"kind": "photo", "mime_type": "image/jpeg", "base64": "IMG", "width": 1,
-                 "height": 1}], None
+    async def fake_extract(telegram, kind, file_id, meta, max_bytes):
+        calls.append(max_bytes)
+        return {"kind": "photo", "mime_type": "image/jpeg", "base64": "IMG", "width": 1,
+                 "height": 1}, None
 
-    monkeypatch.setattr("naruto.media.extract_attachments", fake_extract)
+    monkeypatch.setattr("naruto.media.extract_stored", fake_extract)
     photo = fakes.photo_message(10, sender=BOB)
     await run_message(wired, bot, photo)
     await run_message(wired, bot, message(11, "@naruto_bot what is this?", reply_to=photo))
 
-    assert calls == [(10, 20 * 1024 * 1024)]
+    assert calls == [20 * 1024 * 1024]
     parts = llm.calls[0]["messages"][-1]["content"]
     assert parts[-1]["image_url"]["url"] == "data:image/jpeg;base64,IMG"
-    assert "which the current request replies to" in parts[-2]["text"]
+    assert "A cat." in llm.calls[1]["messages"][-1]["content"]
+    assert "IMG" not in str(llm.calls[1])
+    assert bot.sent[0]["text"] == "🔎 Checking the photo…"
+    await run_message(wired, bot, message(13, "@naruto_bot look again?", reply_to=photo))
+    assert len(calls) == 1 and len(llm.calls) == 3
+    assert sum(m["text"].startswith("🔎") for m in bot.sent) == 1
 
     services.settings.set("media.enabled", False, actor="test")
     await run_message(wired, bot, message(12, "@naruto_bot and this?", reply_to=photo))
     assert isinstance(llm.calls[-1]["messages"][-1]["content"], str)
+
+
+@pytest.mark.parametrize("stored_target", [False, True])
+async def test_reply_image_with_only_one_source_of_reply_metadata(
+        services, wired, bot, monkeypatch, stored_target):
+    enable(services)
+    photo = fakes.photo_message(10, caption="Road marker", offset=1)
+    question = message(11, "@naruto_bot what is the code?", reply_to=photo, offset=2)
+    llm = services.llm = ScriptedLLM("The code reads R7XK.", "R7XK.")
+
+    async def extract(*args):
+        return {"mime_type": "image/png", "base64": "PIXELS"}, None
+
+    monkeypatch.setattr("naruto.media.extract_stored", extract)
+    if stored_target:
+        await wired.recorder.on_message(update(question), context(bot))
+        await wired.recorder.on_message(update(photo), context(bot))
+        question = message(11, question.text, offset=2)
+    await run_message(wired, bot, question)
+
+    question_row = services.messages.get_live(GROUP_ID, 11)
+    stored = services.messages.get_live(GROUP_ID, 10)
+    expected = {stored.id: "The code reads R7XK."} if stored_target else {}
+    assert services.messages.descriptions([0, question_row.id] + list(expected)) == expected
+    assert [call["info"].task for call in llm.calls] == ["image", "reply"]
+    assert "Caption: Road marker" in llm.calls[0]["messages"][-1]["content"][0]["text"]
+    assert "Image from the replied-to message" in llm.calls[1]["messages"][-1]["content"]
+
+
+async def test_duplicate_photo_and_disabled_media_do_not_download_again(
+        services, wired, bot, monkeypatch):
+    enable(services)
+    downloaded = []
+
+    async def extract(*args):
+        downloaded.append(args[2])
+        return {"mime_type": "image/png", "base64": "PIXELS"}, None
+
+    monkeypatch.setattr("naruto.media.extract_stored", extract)
+    llm = services.llm = ScriptedLLM("A blue kite.", "A kite.", "A kite.", "I can't see this one.")
+    photo = fakes.photo_message(10, caption="@naruto_bot what is this?")
+    await run_message(wired, bot, photo)
+    await run_message(wired, bot, photo)
+    services.settings.set("media.enabled", False, actor="test")
+    await run_message(wired, bot, fakes.photo_message(11, caption="@naruto_bot how about this?"))
+
+    assert downloaded == ["big-id"]
+    assert [call["info"].task for call in llm.calls] == ["image", "reply", "reply", "reply"]
+    assert "Looking at images is turned off" in llm.calls[-1]["messages"][-1]["content"]
+    assert sum(item["text"].startswith("🔎") for item in bot.sent) == 1
+
+
+@pytest.mark.parametrize("reply_cached", [False, True])
+async def test_current_and_quoted_photo_each_have_their_description(
+        services, wired, bot, monkeypatch, reply_cached):
+    enable(services)
+    services.settings.set("agent.max_model_requests", 2 if reply_cached else 3, actor="test")
+    vision_answers = ["A red kite."] if reply_cached else ["A red kite.", "A blue kite."]
+    llm = services.llm = ScriptedLLM(*vision_answers, "I like the red one.")
+
+    async def extract(*args):
+        return {"mime_type": "image/png", "base64": "PIXELS"}, None
+
+    monkeypatch.setattr("naruto.media.extract_stored", extract)
+    original = fakes.photo_message(10)
+    await run_message(wired, bot, original)
+    if reply_cached:
+        stored = services.messages.get_live(GROUP_ID, 10)
+        assert services.messages.save_description(stored, "A blue kite.", "old-vision")
+    await run_message(wired, bot, fakes.photo_message(
+        11, caption="@naruto_bot pick one", reply_to=original))
+    ids = [services.messages.get_live(GROUP_ID, n).id for n in (11, 10)]
+    assert services.messages.descriptions(ids) == dict(zip(ids, ("A red kite.", "A blue kite.")))
+    assert len(llm.calls) == len(vision_answers) + 1 and "PIXELS" not in str(llm.calls[-1])
+    assert sum(m["text"].startswith("🔎") for m in bot.sent) == 1
+    request_text = llm.calls[-1]["messages"][-1]["content"]
+    assert f"[Image from the current message {ids[0]}] A red kite." in request_text
+    assert f"[Image from the replied-to message {ids[1]}] A blue kite." in request_text
+
+
+async def test_budget_reserves_answer_after_reading_current_photo(services, wired, bot, monkeypatch):
+    enable(services)
+    services.settings.set("agent.max_model_requests", 2, actor="test")
+    llm = services.llm = ScriptedLLM("A red kite.", "I could see the red one.")
+    downloaded = []
+
+    async def extract(telegram, kind, file_id, meta, max_bytes):
+        downloaded.append(file_id)
+        return {"mime_type": "image/png", "base64": "PIXELS"}, None
+
+    monkeypatch.setattr("naruto.media.extract_stored", extract)
+    original = fakes.photo_message(10)
+    await run_message(wired, bot, original)
+    await run_message(wired, bot, message(
+        11, None, caption="@naruto_bot pick one", reply_to=original,
+        photo=[PhotoSize("current-id", "current-u", 1280, 960)]))
+
+    trigger_id = services.messages.get_live(GROUP_ID, 11).id
+    reply_id = services.messages.get_live(GROUP_ID, 10).id
+    assert downloaded == ["current-id"]
+    assert services.messages.descriptions([trigger_id, reply_id]) == {trigger_id: "A red kite."}
+    prompt = llm.calls[-1]["messages"][-1]["content"]
+    assert "A red kite." in prompt and "No time left" in prompt
+    assert bot.sent[-1]["text"] == "I could see the red one."
+
+
+async def test_replacing_photo_during_inference_discards_description(services, wired, bot, monkeypatch):
+    enable(services)
+
+    class ReplacingLLM(ScriptedLLM):
+        async def chat(self, messages, **kwargs):
+            if kwargs.get("image"):
+                replacement = message(10, None, edit_date=fakes.at(10),
+                                      photo=[PhotoSize("new-id", "new-u", 640, 480)])
+                await wired.recorder.on_edit(update(edited=replacement), context(bot))
+            return await super().chat(messages, **kwargs)
+
+    async def extract(*args):
+        return {"mime_type": "image/png", "base64": "PIXELS"}, None
+
+    monkeypatch.setattr("naruto.media.extract_stored", extract)
+    llm = services.llm = ReplacingLLM("A stale photo.", "Please resend it.")
+    await run_message(wired, bot, fakes.photo_message(10, caption="@naruto_bot what is this?"))
+
+    source = services.messages.get_live(GROUP_ID, 10)
+    assert source.media_file_unique_id == "new-u"
+    assert services.messages.descriptions([source.id]) == {}
+    prompt = llm.calls[-1]["messages"][-1]["content"]
+    assert "A stale photo." not in prompt and "photo changed or was removed" in prompt
+    assert services.runs.recent()[0][0].steps[0]["vision_status"] == "unavailable"
+
+
+async def test_cancelled_photo_analysis_cleans_up_progress(services, wired, bot, monkeypatch):
+    enable(services)
+    services.settings.set("behaviour.progress_after_seconds", 0, actor="test")
+    started = asyncio.Event()
+
+    class PausedLLM(ScriptedLLM):
+        async def chat(self, messages, **kwargs):
+            assert kwargs.get("image")
+            started.set()
+            await asyncio.Future()
+
+    async def extract(*args):
+        return {"mime_type": "image/png", "base64": "PIXELS"}, None
+
+    monkeypatch.setattr("naruto.media.extract_stored", extract)
+    services.llm = PausedLLM()
+    task = asyncio.create_task(run_message(
+        wired, bot, fakes.photo_message(10, caption="@naruto_bot what is this?")))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    source = services.messages.get_live(GROUP_ID, 10)
+    assert services.messages.descriptions([source.id]) == {}
+    assert [item["text"] for item in bot.sent] == ["🔎 Checking the photo…"]
+    assert bot.deleted == [(GROUP_ID, 901)]
+    assert services.runs.recent()[0][0].error == "Request cancelled."
+
+
+async def test_cancelling_while_status_is_sent_prevents_answer_and_cleans_up(
+        services, wired, bot, monkeypatch):
+    enable(services)
+    draining, release = asyncio.Event(), asyncio.Event()
+    send, stop = bot.send_message, Progress.stop
+
+    async def extract(*args):
+        return {"mime_type": "image/png", "base64": "PIXELS"}, None
+
+    async def slow_send(**kwargs):
+        if kwargs["text"].startswith("🔎"):
+            await release.wait()
+        return await send(**kwargs)
+
+    async def notice_stop(progress):
+        draining.set()
+        await stop(progress)
+
+    monkeypatch.setattr("naruto.media.extract_stored", extract)
+    monkeypatch.setattr(bot, "send_message", slow_send)
+    monkeypatch.setattr(Progress, "stop", notice_stop)
+    services.llm = ScriptedLLM("A sign.", "That's a sign.")
+    task = asyncio.create_task(run_message(
+        wired, bot, fakes.photo_message(10, caption="@naruto_bot what is this?")))
+    await asyncio.wait_for(draining.wait(), timeout=1)
+    task.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=1)
+
+    assert [item["text"] for item in bot.sent] == ["🔎 Checking the photo…"]
+    assert bot.deleted == [(GROUP_ID, 901)]
+
+
+async def test_uncited_photo_inspected_after_conversation(services, wired, bot, monkeypatch):
+    enable(services)
+    await run_message(wired, bot, fakes.photo_message(10))
+    await run_message(wired, bot, message(11, "I baked that for Dad."))
+    source = services.messages.get_live(GROUP_ID, 10)
+
+    async def extract(*args):
+        return {"mime_type": "image/png", "base64": "PIXELS"}, None
+
+    monkeypatch.setattr("naruto.media.extract_stored", extract)
+    services.llm = ScriptedLLM([tool_call("describe_image", {
+        "message_id": source.id, "status_phrase": "Inspecting the frosting…"})],
+        "Orange frosting.", "Love the orange frosting!")
+    await run_message(wired, bot, message(12, "@naruto_bot what do you think?"))
+    assert bot.sent[0]["text"] == "🔎 Inspecting the frosting…"
+    assert bot.sent[-1]["text"] == "Love the orange frosting!"
+    assert services.messages.descriptions([source.id]) == {source.id: "Orange frosting."}
+
+    async def offline(*args):
+        pytest.fail("The cached description should avoid a download")
+
+    monkeypatch.setattr("naruto.media.extract_stored", offline)
+    llm = services.llm = ScriptedLLM("The frosting was orange.")
+    await run_message(wired, bot, message(13, "@naruto_bot what colour was the frosting?"))
+    assert "Orange frosting." in llm.calls[0]["messages"][1]["content"]
+    assert [call["info"].task for call in llm.calls] == ["reply"]
+    assert sum(item["text"].startswith("🔎") for item in bot.sent) == 1
+
+
+async def test_unquoted_ambiguity_and_unrelated_question_stay_quiet(services, wired, bot, monkeypatch):
+    enable(services)
+
+    async def unexpected_download(*args):
+        pytest.fail("Answering from the discussion should not open either photo")
+
+    monkeypatch.setattr("naruto.media.extract_stored", unexpected_download)
+    await run_message(wired, bot, fakes.photo_message(10, caption="My cake", offset=1))
+    await run_message(wired, bot, fakes.photo_message(11, caption="My cake too", sender=BOB, offset=2))
+    await run_message(wired, bot, message(12, "Party starts at four.", offset=3))
+    clarification = "Alice's cake or Bob's?"
+    llm = services.llm = ScriptedLLM(clarification, "Four.")
+    await run_message(wired, bot, message(13, "@naruto_bot what do you think?", offset=4))
+    await run_message(wired, bot, message(14, "@naruto_bot when is the party?", offset=5))
+
+    transcript = llm.calls[0]["messages"][1]["content"]
+    assert "[photo] My cake" in transcript and "[photo] My cake too" in transcript
+    assert [call["info"].task for call in llm.calls] == ["reply", "reply"]
+    assert [item["text"] for item in bot.sent] == [clarification, "Four."]
+
+
+async def test_uncited_photo_is_discovered_from_a_nearby_remark(services, wired, bot, monkeypatch):
+    enable(services)
+    for key in ("context.recent_window", "context.window_step"):
+        services.settings.set(key, 1, actor="test")
+    await run_message(wired, bot, fakes.photo_message(10, offset=1))
+    await run_message(wired, bot, message(11, "I baked that for Dad.", offset=2))
+    await run_message(wired, bot, message(12, "The icing looks great.", offset=3))
+    photo = services.messages.get_live(GROUP_ID, 10)
+    remark = services.messages.get_live(GROUP_ID, 11)
+
+    async def extract(*args):
+        return {"mime_type": "image/png", "base64": "PIXELS"}, None
+
+    monkeypatch.setattr("naruto.media.extract_stored", extract)
+    llm = services.llm = ScriptedLLM(
+        [tool_call("search_chat", {"query": "baked Dad"})],
+        [tool_call("get_messages_around", {"message_id": remark.id})],
+        [tool_call("describe_image", {"message_id": photo.id})],
+        "Tiny icing flowers on a white cake.", "Love the icing flowers!")
+    await run_message(wired, bot, message(13, "@naruto_bot what do you think?", offset=4))
+
+    header = f"[{photo.id}] Alice"
+    assert header not in llm.calls[0]["messages"][1]["content"]
+    assert any(header in item["content"] for item in llm.calls[2]["messages"]
+               if item["role"] == "tool")
+    assert services.messages.descriptions([photo.id]) == {photo.id: "Tiny icing flowers on a white cake."}
+    assert bot.sent[-1]["text"] == "Love the icing flowers!"
+
+
+async def test_photo_description_is_available_after_reopening_database(services, wired, bot,
+                                                               monkeypatch, tmp_path):
+    enable(services)
+    original = fakes.photo_message(10, offset=1)
+    await run_message(wired, bot, original)
+    stored = services.messages.get_live(GROUP_ID, 10)
+    description = "One view of the theater. " * 15 + "The marquee reads R7XK."
+    assert services.messages.save_description(stored, description, "old-vision")
+    database_path = tmp_path / "restarted.db"
+    services.db.backup_to(database_path)
+
+    async def unavailable_vision(*args):
+        pytest.fail("A stored description should avoid Telegram and the image endpoint")
+
+    monkeypatch.setattr("naruto.media.extract_stored", unavailable_vision)
+    db = open_database(str(database_path))
+    try:
+        restarted = Services.create(services.bootstrap, db)
+        restarted.status.bot = services.status.bot
+        restarted.settings.set("media.endpoint_url", "http://offline.test/v1", actor="test")
+        llm = restarted.llm = ScriptedLLM("R7XK")
+        recorder = Recorder(restarted)
+        handlers = SimpleNamespace(recorder=recorder, responder=Responder(restarted, recorder))
+        await run_message(handlers, bot, message(
+            11, "@naruto_bot what is on the marquee?", reply_to=original, offset=2))
+    finally:
+        db.close()
+
+    assert len(llm.calls) == 1 and llm.calls[0]["info"].task == "reply"
+    prompt = llm.calls[0]["messages"]
+    assert prompt[-1]["content"].count(description) == 1
+    assert "One view of the theater." not in prompt[1]["content"]
+    assert [item["text"] for item in bot.sent] == ["R7XK"]
+
+
+@pytest.mark.parametrize("failure", [LLMError("echo data:image/png;base64,SECRETPIXELS"),
+                                     "", "echo SECRET\nPIXELS",
+                                     ChatResult("A sign.", None, "vision", 1, None, "content_filter")])
+async def test_image_failure_keeps_payload_out_of_trace_and_can_retry(
+        services, wired, bot, monkeypatch, failure):
+    enable(services)
+
+    async def extract(*args):
+        return {"mime_type": "image/png", "base64": "SECRETPIXELS"}, None
+
+    monkeypatch.setattr("naruto.media.extract_stored", extract)
+    services.llm = ScriptedLLM(failure, "I couldn't see it.")
+    photo = fakes.photo_message(10, caption="@naruto_bot what's this?")
+    await run_message(wired, bot, photo)
+    source = services.messages.get_live(GROUP_ID, 10)
+    assert services.messages.descriptions([source.id]) == {}
+    run = services.runs.recent()[0][0]
+    assert run.status == "ok" and run.steps[0]["vision_status"] == "unavailable"
+    assert "SECRETPIXELS" not in str(run.steps) + str(run.prompt)
+    services.llm = ScriptedLLM("Blue kite.", "It's a kite.")
+    await run_message(wired, bot, message(12, "@naruto_bot try again", reply_to=photo))
+    assert services.messages.descriptions([source.id]) == {source.id: "Blue kite."}
 
 
 # ----------------------------------------------------------------- sending
@@ -855,11 +1227,11 @@ async def test_traced_prompt_never_contains_image_data(services, wired, bot, mon
     enable(services)
     services.llm = FakeLLM(text="A cat.")
 
-    async def fake_extract(msg, max_bytes):
-        return [{"kind": "photo", "mime_type": "image/jpeg", "base64": "SECRETPIXELS", "width": 1,
-                 "height": 1}], None
+    async def fake_extract(telegram, kind, file_id, meta, max_bytes):
+        return {"kind": "photo", "mime_type": "image/jpeg", "base64": "SECRETPIXELS", "width": 1,
+                 "height": 1}, None
 
-    monkeypatch.setattr("naruto.media.extract_attachments", fake_extract)
+    monkeypatch.setattr("naruto.media.extract_stored", fake_extract)
     await run_message(wired, bot, fakes.photo_message(10, caption="@naruto_bot what's this?"))
     run = services.runs.recent()[0][0]
     assert run.image_count == 1 and "SECRETPIXELS" not in str(run.prompt)

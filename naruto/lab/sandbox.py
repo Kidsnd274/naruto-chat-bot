@@ -75,7 +75,6 @@ logger = logging.getLogger(__name__)
 CHAT_ID = -1_000_000
 BOT_ID = 424242
 ACTOR = "lab"
-VISION_REFUSED = "refused the images"
 STATE_META = "lab_sandbox"  # meta key of a saved sandbox's own state
 FEATURES = ("vision",)  # besides tool names, what a scenario may require
 # Canned answers that mean the model server, the queue or the deadline
@@ -151,11 +150,12 @@ class LabLLM:
         self.wait_ms = 0  # time spent waiting for the queue (and retries)
 
     async def chat(self, messages, *, reasoning=None, max_tokens=None, tools=None, stream=False,
-                   background=False, info=None) -> ChatResult:
+                   background=False, info=None, image=False) -> ChatResult:
         started = time.monotonic()
         result = await self.client.chat(
             messages, reasoning=reasoning, max_tokens=max_tokens, tools=tools, stream=stream,
-            background=True, info=RequestInfo(task="lab", lab_attempt_id=self.attempt_id,
+            background=True, image=image, info=RequestInfo(task="image" if image else "lab",
+                                              lab_attempt_id=self.attempt_id,
                                               still_wanted=self.still_wanted))
         elapsed = int((time.monotonic() - started) * 1000)
         self.wait_ms += max(elapsed - result.latency_ms, 0)
@@ -820,9 +820,9 @@ class Sandbox:
             run_error = (result.run or {}).get("error") or result.answer
             return turn_outcome([], error=run_error)
         steps = (result.run or {}).get("steps") or []
-        vision_refused = any(VISION_REFUSED in (s.get("purpose") or "") for s in steps)
+        vision_refused = any(s.get("vision_status") == "unavailable" for s in steps)
         if vision_refused and ("vision" in self.scenario.requires or turn.message.image):
-            return turn_outcome([], skipped="the model server doesn't accept images")
+            return turn_outcome([], skipped="the image model was unavailable")
         if result.run and (result.run.get("error") or "").startswith("Not sent to the model"):
             return turn_outcome([], error=result.run["error"])
         text = result.answer if not result.fallback else ""

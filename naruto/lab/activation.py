@@ -25,6 +25,7 @@ MODES = ("changes", "full")
 # Settings that shape a reply in the sandbox, besides the tunable ones.
 REPLY_KEYS = ("general.timezone", "memory.prompt_notes", "history.lookup_results",
               "media.enabled", "media.max_size_mb", "media.estimated_image_tokens",
+              "media.endpoint_url", "media.model_name",
               "board.format", "board.pin")
 NOT_REPLY = ("model.parallel_requests", "model.background_requests",
              "model.foreground_reserved", "model.background_paused",

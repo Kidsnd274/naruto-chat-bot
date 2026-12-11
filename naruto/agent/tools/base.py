@@ -14,7 +14,7 @@ import time
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Protocol
 
 from naruto.agent.references import MessageReference
-from naruto.llm import ToolCall
+from naruto.llm import RequestNotRun, ToolCall
 
 if TYPE_CHECKING:
     from naruto.agent.context import ContextBuilder
@@ -43,6 +43,7 @@ class RunState:
     deadline: float | None = None  # the run's deadline, in event loop time
     research_calls: int = 0  # research_web lookups sent (one per run)
     research_failed: bool = False  # a lookup was sent and found nothing
+    attempted_images: set[int] = field(default_factory=set)
     exposed_source_ids: set[int] = field(default_factory=set)
     reference: MessageReference | None = None
 
@@ -57,13 +58,19 @@ class RunState:
 
 
 class LookupProgress(Protocol):
-    """Shows people that a slow outside lookup is under way (tg.progress)."""
+    """Shows people that research or image inspection is under way (tg.progress)."""
 
     def lookup_started(self, lines: dict[str, str]) -> None:
         """Acknowledge the lookup and start the timer; doesn't wait for Telegram."""
 
     async def lookup_finished(self) -> None:
         """Stop the timer, letting an edit in progress finish first."""
+
+    def image_started(self, phrase: str) -> None:
+        """Acknowledge an inspection without waiting for Telegram."""
+
+    async def image_finished(self) -> None:
+        """Finish the inspection without waiting for Telegram."""
 
 
 @dataclass
@@ -225,6 +232,8 @@ class ToolRegistry:
         try:
             arguments = validate_arguments(tool, call.arguments)
             result = await tool.handler(context, arguments)
+        except RequestNotRun:
+            raise
         except ToolError as exc:
             return ToolResult(f"Error: {exc}", failed=True)
         except Exception as exc:

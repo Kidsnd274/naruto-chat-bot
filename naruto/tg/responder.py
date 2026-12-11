@@ -16,7 +16,7 @@ from telegram.error import BadRequest, ChatMigrated, NetworkError, TelegramError
 from telegram.ext import ContextTypes
 
 from naruto import media
-from naruto.agent.context import ImageInput
+from naruto.tg.content import media_of
 from naruto.agent.runner import (
     CHAT_DISABLED_ERROR,
     FAILURE_TEXT,
@@ -119,6 +119,10 @@ class Responder:
                 if outcome.status == "ok" and (sent or (outcome.actions and not outcome.text)):
                     if await progress.react("👌"):
                         working = False
+            except asyncio.CancelledError:
+                await progress.stop()
+                await progress.discard()
+                raise
             finally:
                 if working:
                     await progress.react(None)
@@ -159,9 +163,9 @@ class Responder:
                   lookup_progress=None) -> RunOutcome:
         """One agent run, without sending the answer. Callers that don't use
         respond() hold chat_lock() around it."""
-        images = await self._images(message, trigger) if trigger.id else []
+        sources = self._image_sources(message, trigger) if trigger.id else []
         runner = AgentRunner(self.services, telegram_bot, record_sent=self.recorder.record_sent)
-        request = RunRequest(chat=chat, trigger=trigger, bot=bot, skill=skill, images=images,
+        request = RunRequest(chat=chat, trigger=trigger, bot=bot, skill=skill, image_sources=sources,
                              trigger_message_id=message.message_id or None, since=since,
                              note=note, force_reply=force_reply, on_skill=on_skill,
                              on_stage=on_stage, lookup_progress=lookup_progress)
@@ -322,28 +326,21 @@ class Responder:
             on_sent=record,
         )
 
-    async def _images(self, message: Message, trigger: StoredMessage) -> list[ImageInput]:
-        """Download images on demand: the trigger's own, and the one it replies
-        to. Only the Telegram file_id is stored; bytes are never kept."""
-        settings = self.services.settings.for_chat(trigger.chat_id)
-        if not settings["media.enabled"]:
-            return []
-        targets = []
-        if media.has_supported_media(message):
-            targets.append((message, trigger.id, f"Image from message {trigger.id}"))
+    def _image_sources(self, message: Message, trigger: StoredMessage) -> list[StoredMessage]:
+        """Resolve references now. Downloads belong to the bounded run."""
+        sources = [trigger]
+        target = self.services.messages.reply_target(trigger)
         reply = message.reply_to_message
-        if reply is not None and media.has_supported_media(reply):
-            row_id = trigger.reply_to_row_id or 0
-            label = (f"Image from message {row_id}, which the current request replies to"
-                     if row_id else "Image from the message the current request replies to")
-            targets.append((reply, row_id, label))
-        images = []
-        max_bytes = settings["media.max_size_mb"] * 1024 * 1024
-        for source, row_id, label in targets:
-            attachments, failure = await media.extract_attachments(source, max_bytes=max_bytes)
-            if failure:
-                logger.info("Image for message %s unavailable: %s", row_id, failure)
-            for attachment in attachments:
-                images.append(ImageInput(row_id=row_id, mime_type=attachment["mime_type"],
-                                         base64=attachment["base64"], label=label))
-        return images
+        if target is None and reply and reply.chat_id == message.chat_id:
+            stored = self.services.messages.get_live(reply.chat_id, reply.message_id)
+            if stored is not None and stored.chat_id == trigger.chat_id:
+                target = stored
+            elif stored is None and (ref := media_of(reply)):
+                # An embedded reply without a stored original is eligible for this turn only.
+                target = replace(trigger, id=0, message_id=reply.message_id, text=reply.caption or "",
+                                 media_kind=ref.kind,
+                                 media_file_id=ref.file_id, media_file_unique_id=ref.file_unique_id,
+                                 media_meta=ref.meta)
+        if target and target.deleted_at is None:
+            sources.append(target)
+        return [s for s in sources if media.stored_media_supported(s.media_kind, s.media_meta)]

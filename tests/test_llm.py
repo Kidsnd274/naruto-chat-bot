@@ -2,6 +2,8 @@
 single-flight (ported from the old test_ai_client.py)."""
 
 import asyncio
+import json
+import traceback
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -9,6 +11,8 @@ import httpx
 import openai
 import pytest
 
+from naruto import llm as llm_module
+from naruto.bootstrap import LOCAL_API_KEY
 from naruto.llm import LLMClient, LLMError, split_reasoning
 
 MSG = [{"role": "user", "content": "hi"}]
@@ -184,3 +188,165 @@ def test_client_is_rebuilt_when_the_endpoint_changes(services):
     second = client._get_client()
     assert second is not first
     assert str(second.base_url).startswith("http://gufo:8080/v1")
+
+
+MAIN_ENDPOINT = "http://chat.test/v1"
+IMAGE_ENDPOINT = "http://image.test/v1"
+IMAGE_DATA = "data:image/jpeg;base64,dmlzaW9uLXBheWxvYWQ="
+IMAGE_MSG = [{"role": "user", "content": [
+    {"type": "image_url", "image_url": {"url": IMAGE_DATA}},
+]}]
+
+
+def bind_mock_servers(monkeypatch, handler):
+    """Use the real SDK with an in-process transport and record each HTTP call."""
+    constructor = openai.AsyncOpenAI
+    requests = []
+
+    async def dispatch(request):
+        requests.append(request)
+        return await handler(request)
+
+    def client(**kwargs):
+        http = httpx.AsyncClient(transport=httpx.MockTransport(dispatch))
+        return constructor(http_client=http, **kwargs)
+
+    monkeypatch.setattr(openai, "AsyncOpenAI", client)
+    return requests
+
+
+def models_response(first):
+    return httpx.Response(200, json={"object": "list", "data": [
+        {"id": name, "object": "model", "created": 0, "owned_by": "test"}
+        for name in (first, "other")
+    ]})
+
+
+def completion_response(request):
+    model = json.loads(request.content)["model"]
+    return httpx.Response(200, json={
+        "id": "completion", "object": "chat.completion", "created": 0, "model": model,
+        "choices": [{"index": 0, "finish_reason": "stop",
+                     "message": {"role": "assistant", "content": "OK"}}],
+    })
+
+
+@pytest.mark.parametrize("endpoint,name,model,discovery", [
+    ("", "", "chat-first", ("chat.test", "main-secret")),
+    ("", "image-explicit", "image-explicit", None),
+    (IMAGE_ENDPOINT, "image-explicit", "image-explicit", None),
+    (IMAGE_ENDPOINT, "", "image-first", ("image.test", "image-secret")),
+])
+async def test_image_route_combinations(services, monkeypatch, endpoint, name, model, discovery):
+    async def handle(request):
+        if request.method == "GET":
+            return models_response(request.url.host.split(".")[0] + "-first")
+        return completion_response(request)
+
+    requests = bind_mock_servers(monkeypatch, handle)
+    services.settings.set_many({"model.endpoint_url": MAIN_ENDPOINT, "media.endpoint_url": endpoint,
+                                "media.model_name": name}, actor="t")
+    client = LLMClient(services.settings, "main-secret", services.requests,
+                       image_api_key="image-secret")
+    first = await client.chat(IMAGE_MSG, image=True)
+    second = await client.chat(IMAGE_MSG, image=True)
+    assert first.model == second.model == model
+    get = [request for request in requests if request.method == "GET"]
+    destinations = [(r.url.host, r.headers["Authorization"]) for r in get]
+    assert destinations == ([(discovery[0], f"Bearer {discovery[1]}")] if discovery else [])
+    posts = [request for request in requests if request.method == "POST"]
+    assert len(posts) == 2
+    for request in posts:
+        assert str(request.url) == (endpoint or MAIN_ENDPOINT) + "/chat/completions"
+        assert request.headers["Authorization"] == (
+            "Bearer image-secret" if endpoint else "Bearer main-secret")
+        assert json.loads(request.content)["messages"] == IMAGE_MSG
+    assert len(services.requests.recent(task="image", state="done")) == 2
+
+
+async def test_same_server_image_discovery_uses_main_key(services, monkeypatch):
+    async def handle(request):
+        if request.method == "GET":
+            return models_response("first-on-main")
+        return completion_response(request)
+
+    requests = bind_mock_servers(monkeypatch, handle)
+    services.settings.set_many({"model.endpoint_url": MAIN_ENDPOINT, "model.name": "pinned-chat",
+                                "media.endpoint_url": MAIN_ENDPOINT + "/"}, actor="t")
+    client = LLMClient(services.settings, "main-secret", image_api_key="image-secret")
+    result = await client.chat(IMAGE_MSG, image=True)
+    assert result.model == "first-on-main"
+    assert [r.headers["Authorization"] for r in requests] == ["Bearer main-secret"] * 2
+
+
+async def test_chat_and_image_discover_separately_and_keep_endpoint_on_retry(
+        services, monkeypatch, caplog):
+    image_started, release_image = asyncio.Event(), asyncio.Event()
+    image_calls = 0
+
+    async def handle(request):
+        nonlocal image_calls
+        if request.method == "GET":
+            return models_response(request.url.host.split(".")[0] + "-first")
+        if request.url.host == "image.test":
+            image_calls += 1
+            if image_calls == 1:
+                image_started.set()
+                await release_image.wait()
+                return httpx.Response(503, json={"error": {"message": IMAGE_DATA}})
+        return completion_response(request)
+
+    requests = bind_mock_servers(monkeypatch, handle)
+    monkeypatch.setattr(llm_module, "RETRY_DELAY_SECONDS", 0)
+    services.settings.set_many({"model.endpoint_url": MAIN_ENDPOINT,
+                                "media.endpoint_url": IMAGE_ENDPOINT,
+                                "model.parallel_requests": 2}, actor="t")
+    client = LLMClient(services.settings, "main-secret", services.requests)
+    vision = asyncio.create_task(client.chat(IMAGE_MSG, image=True))
+    await asyncio.wait_for(image_started.wait(), timeout=1)
+    try:
+        assert (await client.chat(MSG)).model == "chat-first"
+        services.settings.set_many({"media.endpoint_url": "http://replacement.test/v1",
+                                    "media.model_name": "replacement"}, actor="t")
+    finally:
+        release_image.set()
+    assert (await vision).model == "image-first"
+    assert (await client.chat(IMAGE_MSG, image=True)).model == "replacement"
+    assert [(r.method, r.url.host, r.headers["Authorization"]) for r in requests] == [
+        ("GET", "image.test", f"Bearer {LOCAL_API_KEY}"),
+        ("POST", "image.test", f"Bearer {LOCAL_API_KEY}"),
+        ("GET", "chat.test", "Bearer main-secret"),
+        ("POST", "chat.test", "Bearer main-secret"),
+        ("POST", "image.test", f"Bearer {LOCAL_API_KEY}"),
+        ("POST", "replacement.test", f"Bearer {LOCAL_API_KEY}"),
+    ]
+    assert json.loads(requests[4].content)["model"] == "image-first"
+    done = services.requests.recent(task="image")
+    assert [row.attempts for row in done] == [1, 2]
+    assert "HTTP 503" in caplog.text
+    assert IMAGE_DATA not in caplog.text
+
+
+@pytest.mark.parametrize("discover", [True, False])
+async def test_image_error_drops_echoed_payload(services, monkeypatch, caplog, discover):
+    async def handle(request):
+        return httpx.Response(400, json={"error": {"message": f"Image refused: {IMAGE_DATA}"}})
+
+    requests = bind_mock_servers(monkeypatch, handle)
+    services.settings.set_many({"model.endpoint_url": MAIN_ENDPOINT,
+                                "media.endpoint_url": IMAGE_ENDPOINT,
+                                "media.model_name": "" if discover else "vision"}, actor="t")
+    client = LLMClient(services.settings, "main-secret", services.requests)
+    with pytest.raises(LLMError) as error:
+        await client.chat(IMAGE_MSG, image=True)
+    assert error.value.category == "api_status" and error.value.status_code == 400
+    assert "HTTP 400" in str(error.value)
+    assert IMAGE_DATA not in "".join(traceback.format_exception(error.value))
+    assert IMAGE_DATA not in caplog.text
+    assert len(requests) == 1 and requests[0].url.host == "image.test"
+    rows = services.requests.recent(task="image")
+    if discover:
+        assert rows == []
+    else:
+        assert len(rows) == 1 and rows[0].state == "failed"
+        assert rows[0].error == str(error.value)

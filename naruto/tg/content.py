@@ -38,6 +38,13 @@ class MediaRef:
 
 
 def _file_ref(kind: str, obj, **meta) -> MediaRef:
+    meta.setdefault("file_size", getattr(obj, "file_size", None))
+    if kind in (markers.STICKER, markers.ANIMATION, markers.VIDEO, markers.VIDEO_NOTE,
+                markers.DOCUMENT):
+        thumbnail = getattr(obj, "thumbnail", None)
+        if thumbnail is not None:
+            meta["thumbnail_file_id"] = getattr(thumbnail, "file_id", None)
+            meta["thumbnail_file_size"] = getattr(thumbnail, "file_size", None)
     return MediaRef(
         kind=kind,
         file_id=getattr(obj, "file_id", None),

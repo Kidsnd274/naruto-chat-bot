@@ -7,7 +7,7 @@ within its own limit, and the web admin's queue page shows both.
 """
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 import logging
 import re
@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 import openai
 
+from naruto.bootstrap import LOCAL_API_KEY
 from naruto.model_queue import (
     BACKGROUND,
     FOREGROUND,
@@ -51,9 +52,12 @@ class LLMError(Exception):
     """The model request failed; the message is safe to log. ``transient``
     errors (connection refused, 5xx, 429) are worth one retry."""
 
-    def __init__(self, message: str = "", *, transient: bool = False):
+    def __init__(self, message: str = "", *, transient: bool = False,
+                 category: str | None = None, status_code: int | None = None):
         super().__init__(message)
         self.transient = transient
+        self.category = category
+        self.status_code = status_code
 
 
 class RequestNotRun(LLMError):
@@ -154,20 +158,26 @@ def split_reasoning(content: str) -> tuple[str, str | None]:
     return text.strip(), reasoning
 
 
+@dataclass(frozen=True)
+class _Endpoint:
+    url: str
+    api_key: str = field(repr=False)
+
+
 class LLMClient:
     def __init__(self, settings: SettingsService, api_key: str,
                  requests: "ModelRequestRepository | None" = None, *,
-                 queue: ModelQueue | None = None):
+                 queue: ModelQueue | None = None, image_api_key: str = ""):
         """``queue`` shares another client's queue: a prompt-lab sandbox
         builds requests from its own settings but waits its turn with the
         bot's requests."""
         self.settings = settings
         self.api_key = api_key
+        self.image_api_key = image_api_key or LOCAL_API_KEY
         self.requests = requests
-        self._client: openai.AsyncOpenAI | None = None
-        self._client_key: tuple | None = None
+        self._clients: dict[bool, tuple[_Endpoint, int, openai.AsyncOpenAI]] = {}
         self._queue: ModelQueue | None = queue
-        self._listed_model: tuple[str, str] | None = None  # (endpoint, model)
+        self._listed_models: dict[_Endpoint, str] = {}
 
     @property
     def queue(self) -> ModelQueue:
@@ -187,21 +197,32 @@ class LLMClient:
 
     # -------------------------------------------------------------- client
 
-    def _get_client(self) -> openai.AsyncOpenAI:
-        key = (
-            self.settings["model.endpoint_url"],
-            self.settings["model.request_timeout_seconds"],
-        )
-        if self._client is None or self._client_key != key:
-            endpoint, timeout = key
-            self._client = openai.AsyncOpenAI(
-                api_key=self.api_key,
-                base_url=endpoint,
+    def _main_endpoint(self) -> _Endpoint:
+        return _Endpoint(self.settings["model.endpoint_url"].rstrip("/"), self.api_key)
+
+    def _get_client(self, separate_image_endpoint: _Endpoint | None = None) -> openai.AsyncOpenAI:
+        endpoint = separate_image_endpoint or self._main_endpoint()
+        timeout = self.settings["model.request_timeout_seconds"]
+        separate = separate_image_endpoint is not None
+        cached = self._clients.get(separate)
+        if cached is None or cached[:2] != (endpoint, timeout):
+            client = openai.AsyncOpenAI(
+                api_key=endpoint.api_key,
+                base_url=endpoint.url,
                 timeout=float(timeout),
                 max_retries=0,  # chat() retries itself, outside its queue slot
             )
-            self._client_key = key
-        return self._client
+            self._clients[separate] = (endpoint, timeout, client)
+            return client
+        return cached[2]
+
+    def _image_route(self, main: _Endpoint, main_model: str) -> tuple[_Endpoint, str]:
+        url = self.settings["media.endpoint_url"].rstrip("/")
+        name = self.settings["media.model_name"]
+        if not url:
+            return main, name or main_model
+        endpoint = main if url == main.url else _Endpoint(url, self.image_api_key)
+        return endpoint, name
 
     # ------------------------------------------------------------- request
 
@@ -246,16 +267,22 @@ class LLMClient:
 
     async def resolve_model(self) -> str:
         """The configured model name, or the first model the server lists."""
-        name = self.settings["model.name"]
+        return await self._resolve_model(self._main_endpoint(), self.settings["model.name"],
+                                         self._get_client())
+
+    async def _resolve_model(self, endpoint: _Endpoint, name: str,
+                             client: openai.AsyncOpenAI) -> str:
         if name:
             return name
-        endpoint = self.settings["model.endpoint_url"]
-        if self._listed_model and self._listed_model[0] == endpoint:
-            return self._listed_model[1]
-        models = await self.list_models()
+        if endpoint in self._listed_models:
+            return self._listed_models[endpoint]
+        models = await self.list_models(client=client)
         if not models:
-            raise LLMError("No model name is set and the server lists no models.")
-        self._listed_model = (endpoint, models[0])
+            raise LLMError("No model name is set and the server lists no models.",
+                           category="no_models")
+        if len(self._listed_models) >= 2:
+            self._listed_models.pop(next(iter(self._listed_models)))
+        self._listed_models[endpoint] = models[0]
         return models[0]
 
     async def chat(
@@ -267,16 +294,31 @@ class LLMClient:
         tools: list[dict] | None = None,
         stream: bool = False,
         background: bool = False,
+        image: bool = False,
         info: RequestInfo | None = None,
     ) -> ChatResult:
         """One model request through the queue. ``background`` work waits
         while replies are waiting; ``info`` says what the request is for (the
-        queue page). Raises LLMError (RequestNotRun if it never ran)."""
-        info = info or RequestInfo(task="background" if background else "reply")
+        queue page). ``image`` selects the image endpoint and model.
+        Raises LLMError (RequestNotRun if the queue refused it)."""
+        if info is None:
+            task = "image" if image else "background" if background else "reply"
+            info = RequestInfo(task=task)
+        elif image and info.task != "image":
+            info = replace(info, task="image")
         priority = BACKGROUND if background else FOREGROUND
-        model = await self.resolve_model()  # listing models takes no slot
-        kwargs = self.build_request(messages, model=model, reasoning=reasoning,
-                                    max_tokens=max_tokens, tools=tools)
+        try:
+            main = self._main_endpoint()
+            name = self.settings["model.name"]
+            endpoint, name = self._image_route(main, name) if image else (main, name)
+            client = self._get_client() if endpoint == main else self._get_client(endpoint)
+            model = await self._resolve_model(endpoint, name, client)  # takes no slot
+            kwargs = self.build_request(messages, model=model, reasoning=reasoning,
+                                        max_tokens=max_tokens, tools=tools)
+        except Exception as exc:
+            if image:
+                raise _image_error(exc, "route_setup") from None
+            raise
         queue = self.queue
         ticket = None
         while True:
@@ -285,33 +327,36 @@ class LLMClient:
             except QueueRefused as exc:
                 raise RequestNotRun(exc.reason, str(exc)) from None
             try:
-                result = await request_completion(self._get_client(), kwargs, stream=stream,
+                result = await request_completion(client, kwargs, stream=stream,
                                                   tools_offered=bool(tools))
-            except LLMError as exc:
-                if exc.transient and ticket.attempt == 1:
-                    logger.warning("Model request failed (%s); trying once more.", exc)
-                    queue.release(ticket, RETRYING, str(exc))
+            except asyncio.CancelledError:
+                queue.release(ticket, "expired", "The caller stopped waiting.")
+                raise
+            except BaseException as exc:
+                error = _image_error(exc, "response_error") if image else exc
+                if isinstance(error, LLMError) and error.transient and ticket.attempt == 1:
+                    logger.warning("Model request failed (%s); trying once more.", error)
+                    queue.release(ticket, RETRYING, str(error))
                     try:
                         await asyncio.sleep(RETRY_DELAY_SECONDS)
                     except asyncio.CancelledError:
                         queue.abandon(ticket, "The caller stopped waiting.")
                         raise
                     continue
-                queue.release(ticket, "failed", str(exc))
-                raise
-            except asyncio.CancelledError:
-                queue.release(ticket, "expired", "The caller stopped waiting.")
-                raise
-            except BaseException as exc:
-                queue.release(ticket, "failed", f"{type(exc).__name__}: {exc}")
+                message = (str(error) if isinstance(error, LLMError)
+                           else f"{type(exc).__name__}: {exc}")
+                queue.release(ticket, "failed", message)
+                if error is not exc and isinstance(exc, Exception):
+                    raise error from None
                 raise
             queue.release(ticket, "done")
             return result
 
     # -------------------------------------------------------------- health
 
-    async def list_models(self, timeout: float = 10.0) -> list[str]:
-        client = self._get_client().with_options(timeout=timeout, max_retries=0)
+    async def list_models(self, timeout: float = 10.0, *,
+                          client: openai.AsyncOpenAI | None = None) -> list[str]:
+        client = (client or self._get_client()).with_options(timeout=timeout, max_retries=0)
         models = []
         async for model in client.models.list():
             models.append(model.id)
@@ -319,6 +364,26 @@ class LLMClient:
 
 
 # ------------------------------------------------------------------ requests
+
+def _image_error(exc: BaseException, fallback: str) -> LLMError:
+    """An image server or transport can echo the request in an error."""
+    source = exc.__cause__ if isinstance(exc, LLMError) else exc
+    category = getattr(exc, "category", None) or fallback
+    status_code = None
+    transient = isinstance(source, OSError)
+    if isinstance(source, openai.APIError):
+        transient = _transient(source)
+    if isinstance(source, openai.APITimeoutError):
+        category = "api_timeout"
+    elif isinstance(source, openai.APIConnectionError):
+        category = "api_connection"
+    elif isinstance(source, openai.APIStatusError):
+        category = "api_status"
+        status_code = source.status_code
+    details = f"{category}, HTTP {status_code}" if status_code is not None else category
+    return LLMError(f"Image request failed ({details}).", transient=transient,
+                    category=category, status_code=status_code)
+
 
 async def request_completion(client, kwargs: dict, *, stream: bool = False,
                              tools_offered: bool = False) -> ChatResult:
@@ -367,7 +432,7 @@ def _transient(exc: openai.APIError) -> bool:
 
 def _from_response(response) -> dict:
     if not getattr(response, "choices", None):
-        raise LLMError("The server returned no choices.")
+        raise LLMError("The server returned no choices.", category="no_choices")
     choice = response.choices[0]
     message = choice.message
     calls = []

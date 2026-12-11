@@ -117,7 +117,8 @@ class Services:
             reminders=ReminderRepository(db),
             history=HistoryRepository(db),
             requests=requests,
-            llm=LLMClient(settings, bootstrap.openai_api_key, requests),
+            llm=LLMClient(settings, bootstrap.openai_api_key, requests,
+                          image_api_key=bootstrap.image_api_key),
             seed=seed or SeedData(),
         )
 

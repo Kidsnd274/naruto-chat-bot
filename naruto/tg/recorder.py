@@ -118,7 +118,14 @@ class Recorder:
         if chat is None or not chat.enabled:
             return
         text, entities = text_and_entities(message)
+        media = media_of(message)
         edit_date = int(message.edit_date.timestamp()) if message.edit_date else None
-        self.services.messages.apply_edit(message.chat_id, message.message_id,
-                                          text=text, edit_date=edit_date, text_entities=entities,
-                                          is_topic_message=bool(message.is_topic_message))
+        self.services.messages.apply_edit(
+            message.chat_id, message.message_id,
+            text=text, edit_date=edit_date, text_entities=entities,
+            is_topic_message=bool(message.is_topic_message),
+            media_kind=media.kind if media else None,
+            media_file_id=media.file_id if media else None,
+            media_file_unique_id=media.file_unique_id if media else None,
+            media_meta=(media.meta or {}) if media else {},
+        )

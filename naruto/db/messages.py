@@ -82,8 +82,18 @@ class StoredMessage:
     def is_live(self) -> bool:
         return self.source == LIVE
 
+    @property
+    def attachment_identity(self) -> tuple[str | None, str | None, str | None]:
+        """Telegram can change a file ID while keeping the same unique ID."""
+        return (self.media_kind, self.media_file_unique_id,
+                self.media_file_id if self.media_file_unique_id is None else None)
+
 
 _INSERT_COLUMNS = [f.name for f in fields(NewMessage)] + ["reply_to_row_id", "created_at"]
+_ATTACHMENT_MATCH = (
+    "media_kind IS ? AND media_file_unique_id IS ? "
+    "AND (media_file_unique_id IS NOT NULL OR media_file_id IS ?)"
+)
 
 
 def fts_query(text: str) -> str | None:
@@ -223,15 +233,36 @@ class MessageRepository:
         edit_date: int | None,
         text_entities: list[dict] | None = None,
         is_topic_message: bool | None = None,
+        media_kind: str | None = None,
+        media_file_id: str | None = None,
+        media_file_unique_id: str | None = None,
+        media_meta: dict | None = None,
     ) -> bool:
-        cursor = self.db.execute(
-            "UPDATE messages SET text = ?, edit_date = ?, text_entities = ?, "
-            "is_topic_message = COALESCE(?, is_topic_message) "
-            "WHERE source = 'live' AND origin_chat_id = ? AND message_id = ?",
-            (text, edit_date or self.db.now(),
-             json.dumps(text_entities, ensure_ascii=False) if text_entities is not None else None,
-             is_topic_message, origin_chat_id, message_id),
+        """Refresh the attachment when media metadata is supplied ({} for no media)."""
+        edited_at = edit_date or self.db.now()
+        assignments = ("text = ?, edit_date = ?, text_entities = ?, "
+                       "is_topic_message = COALESCE(?, is_topic_message)")
+        values = (
+            text, edited_at,
+            json.dumps(text_entities, ensure_ascii=False) if text_entities is not None else None,
+            is_topic_message,
         )
+        target = ("source = 'live' AND origin_chat_id = ? AND message_id = ? "
+                  "AND (edit_date IS NULL OR edit_date <= ?)")
+        coordinates = (origin_chat_id, message_id, edited_at)
+        with self.db.transaction():
+            if media_meta is not None:
+                self.db.execute(
+                    "DELETE FROM media_descriptions WHERE message_row_id = ("
+                    f"SELECT id FROM messages WHERE {target} AND NOT ({_ATTACHMENT_MATCH}))",
+                    (*coordinates, media_kind, media_file_unique_id, media_file_id),
+                )
+                assignments += (", media_kind = ?, media_file_id = ?, "
+                                "media_file_unique_id = ?, media_meta = ?")
+                values += (media_kind, media_file_id, media_file_unique_id,
+                           json.dumps(media_meta, ensure_ascii=False) if media_meta else None)
+            cursor = self.db.execute(f"UPDATE messages SET {assignments} WHERE {target}",
+                                     (*values, *coordinates))
         return cursor.rowcount > 0
 
     def delete_for_chat(
@@ -313,6 +344,13 @@ class MessageRepository:
             (origin_chat_id, message_id),
         )
         return StoredMessage.from_row(row) if row else None
+
+    def reply_target(self, message: StoredMessage) -> StoredMessage | None:
+        """Resolve a stored reply link or its same-chat Telegram coordinates."""
+        target = self.get(message.reply_to_row_id) if message.reply_to_row_id else None
+        if target is None and message.is_live and message.reply_to_message_id:
+            target = self.get_live(message.origin_chat_id, message.reply_to_message_id)
+        return target if target is not None and target.chat_id == message.chat_id else None
 
     def count(self, chat_id: int, source: str | None = None) -> int:
         if source is None:
@@ -506,13 +544,21 @@ class MessageRepository:
             f"WHERE message_row_id IN ({placeholders})", row_ids)}
 
     def save_description(self, message: StoredMessage, description: str,
-                         model: str | None) -> None:
-        self.db.execute(
+                         model: str | None) -> bool:
+        """Save only while the live message still holds the observed attachment."""
+        cursor = self.db.execute(
             "INSERT INTO media_descriptions (message_row_id, chat_id, description, model, "
-            "created_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(message_row_id) DO UPDATE SET "
+            "created_at) SELECT id, chat_id, ?, ?, ? FROM messages "
+            "WHERE id = ? AND chat_id = ? AND origin_chat_id = ? AND message_id = ? "
+            "AND created_at = ? AND source = 'live' AND deleted_at IS NULL "
+            f"AND {_ATTACHMENT_MATCH} ON CONFLICT(message_row_id) DO UPDATE SET "
             "description = excluded.description, model = excluded.model, "
             "created_at = excluded.created_at",
-            (message.id, message.chat_id, description, model, self.db.now()))
+            (description, model, self.db.now(), message.id, message.chat_id,
+             message.origin_chat_id, message.message_id, message.created_at,
+             *message.attachment_identity),
+        )
+        return cursor.rowcount > 0
 
     def update_media_meta(self, row_id: int, meta: dict) -> None:
         self.db.execute("UPDATE messages SET media_meta = ? WHERE id = ?",

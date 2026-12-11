@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_DATABASE_PATH = "data/naruto.db"
 DEFAULT_WEB_HOST = "127.0.0.1"
 DEFAULT_WEB_PORT = 8765
+LOCAL_API_KEY = "not-set"
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,7 @@ class Bootstrap:
     database_path: str
     web_host: str
     web_port: int
+    image_api_key: str = ""
 
     @property
     def web_enabled(self) -> bool:
@@ -54,7 +56,7 @@ def load_bootstrap() -> Bootstrap:
         # Local OpenAI-compatible servers usually ignore the key, but the SDK
         # refuses an empty one.
         logger.warning("OPENAI_API_KEY is not set; sending a placeholder key.")
-        api_key = "not-set"
+        api_key = LOCAL_API_KEY
 
     admin_password = os.getenv("ADMIN_PASSWORD", "")
     if not admin_password:
@@ -77,4 +79,5 @@ def load_bootstrap() -> Bootstrap:
         database_path=os.getenv("DATABASE_PATH", "").strip() or DEFAULT_DATABASE_PATH,
         web_host=os.getenv("WEB_HOST", "").strip() or DEFAULT_WEB_HOST,
         web_port=web_port,
+        image_api_key=os.getenv("IMAGE_API_KEY", "").strip(),
     )

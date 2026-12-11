@@ -18,7 +18,6 @@ import asyncio
 from dataclasses import dataclass, field
 import json
 import logging
-import re
 from typing import Callable
 
 from naruto.agent.claims import check_note, missing_actions
@@ -29,14 +28,13 @@ from naruto.agent.text import (
     clean_model_output,
     estimate_request_tokens,
     estimate_text_tokens,
-    has_images,
     strip_bot_mention,
     strip_internal_json,
     without_image_data,
-    without_images,
 )
 from naruto.agent.tools import RunState, ToolContext, ToolRegistry, default_registry
-from naruto.agent.tools.base import LookupProgress, timed
+from naruto.agent.tools.base import LookupProgress, ToolError, timed
+from naruto.agent.tools.media import read_image
 from naruto.agent.tools.group import POSTING_TOOLS
 from naruto.db.chats import Chat
 from naruto.db.messages import StoredMessage
@@ -51,7 +49,6 @@ DEADLINE_TEXT = "Sorry, that took too long. Please try again."
 STUCK_TEXT = "Sorry, I got stuck on that one. Could you ask again, a bit more specifically?"
 LAST_CALL_NOTE = ("[No more tool calls are available in this response. Write your answer "
                   "now with what you have.]")
-IMAGES_REFUSED_NOTE = "[The image can't be shown: the model server doesn't accept images.]"
 CHAT_DISABLED_ERROR = "Stopped: the chat was disabled while it ran."
 SHORTENED_NOTE = "\n…[shortened to fit the input budget]"
 MIN_TOOL_RESULT_CHARS = 400  # tool results aren't shortened below this
@@ -60,9 +57,6 @@ TRACE_TEXT_CHARS = 20_000
 # Tools that read further back in the chat: the "reading" stage.
 READING_TOOLS = ("search_chat", "get_messages_around", "get_earlier_messages",
                  "search_history_summaries")
-# How OpenAI-compatible servers word a refused image (Halogen without a
-# vision tower, llama.cpp without an mmproj, text-only models).
-_IMAGES_REFUSED = re.compile(r"image|vision|multimodal|mmproj", re.IGNORECASE)
 
 
 class RequestTooLarge(LLMError):
@@ -75,6 +69,7 @@ class RunRequest:
     trigger: StoredMessage
     bot: BotIdentity
     skill: str = "banter"
+    image_sources: list[StoredMessage] = field(default_factory=list)
     images: list[ImageInput] = field(default_factory=list)
     trigger_message_id: int | None = None  # the Telegram message ID
     since: int | None = None  # read every message since then instead of the recent window
@@ -125,6 +120,11 @@ class AgentRunner:
         try:
             async with asyncio.timeout(deadline):
                 return await self._loop(request, state)
+        except asyncio.CancelledError:
+            self._finish(state, status="error", error="Request cancelled.")
+            raise
+        except RequestNotRun as exc:
+            return self._failed(state, exc, result=None, totals={"latency_ms": 0})
         except TimeoutError:
             logger.warning("Run %s hit the %s s deadline", run_id,
                            settings["agent.deadline_seconds"])
@@ -171,6 +171,21 @@ class AgentRunner:
         skill = get_skill(request.skill)
         since = request.since
         builder = ContextBuilder(services)
+        if request.image_sources:
+            image_ctx = ToolContext(services, self.telegram, request.chat, request.trigger,
+                                    request.bot, builder, state, lookup_progress=request.lookup_progress)
+            for source in request.image_sources:
+                try:
+                    description = await read_image(image_ctx, source)
+                except ToolError as exc:
+                    description = f"[Unavailable: {exc}]"
+                if source.id == request.trigger.id:
+                    label = f"Image from the current message {source.id}"
+                elif source.id:
+                    label = f"Image from the replied-to message {source.id}"
+                else:
+                    label = "Image from the replied-to message"
+                request.images.append(ImageInput(source.id, description, label))
         prompt, messages, allowed, tools, context = self._prepare(request, skill, since, state,
                                                                   builder)
         max_tool_calls = settings["agent.max_tool_calls"]
@@ -373,10 +388,7 @@ class AgentRunner:
             prompt = builder.build(request.chat, request.trigger, bot=request.bot,
                                    images=request.images, skill=skill.name, since=since,
                                    note=request.note, reserved_tokens=follow_ups)
-            base = prompt.messages
-            if has_images(base) and not has_images(messages):
-                base = without_images(base, IMAGES_REFUSED_NOTE)  # refused earlier
-            messages[:3] = base
+            messages[:3] = prompt.messages
             dropped = prompt.dropped
         while estimate_request_tokens(messages, tools, image_tokens) > budget:
             results = [(index, m) for index, m in enumerate(messages) if m.get("role") == "tool"
@@ -420,20 +432,8 @@ class AgentRunner:
         llm = self.llm or self.services.llm
         info = RequestInfo(task="reply", chat_id=chat.chat_id, run_id=state.run_id,
                            still_wanted=lambda: self._chat_enabled(chat))
-        try:
-            return await llm.chat(messages, reasoning=reasoning, tools=tools or None,
-                                  stream=self.stream, info=info)
-        except LLMError as exc:
-            if not (has_images(messages) and _IMAGES_REFUSED.search(str(exc))):
-                raise
-            # A text-only model: answer without the images rather than not at all.
-            logger.warning("The model server refused images (%s); asking without them.", exc)
-            state.steps.append({"type": "model", "request": state.model_requests,
-                                "error": str(exc)[:500],
-                                "purpose": "refused the images; asked again without them"})
-            messages[:] = without_images(messages, IMAGES_REFUSED_NOTE)
-            return await llm.chat(messages, reasoning=reasoning, tools=tools or None,
-                                  stream=self.stream, info=info)
+        return await llm.chat(messages, reasoning=reasoning, tools=tools or None,
+                              stream=self.stream, info=info)
 
     def _failed(self, state: RunState, exc: LLMError, *, result: ChatResult | None,
                 totals: dict) -> RunOutcome:

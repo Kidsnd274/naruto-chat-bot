@@ -50,10 +50,9 @@ HISTORY_TOOL = "search_history_summaries"
 
 @dataclass
 class ImageInput:
-    """An image downloaded on demand for the current request."""
+    """Text obtained from the photo, or its availability status."""
     row_id: int
-    mime_type: str
-    base64: str
+    description: str
     label: str = ""
 
 
@@ -126,15 +125,16 @@ class ContextBuilder:
             {m.sender_id for m in window} | {trigger.sender_id})
         self._descriptions = self.services.messages.descriptions(
             [m.id for m in window] + [trigger.id])
-        target = (self.services.messages.get(trigger.reply_to_row_id)
-                  if trigger.reply_to_row_id is not None else None)
-        if target is not None and (target.chat_id != chat.chat_id or target.deleted_at is not None):
+        target = self.services.messages.reply_target(trigger)
+        if target is not None and target.deleted_at is not None:
             target = None
+        for image in images:
+            self._descriptions.pop(image.row_id, None)  # included with the current request
         shared_state = self._shared_state(chat, tz)
 
-        def current(kept_ids):
+        def current(kept_ids, description_limit=None):
             return self._current_request(trigger, target, kept_ids, images, bot, tz,
-                                         note, now, state=shared_state)
+                                         note, now, state=shared_state, description_limit=description_limit)
 
         header = self._chat_header(chat, bot)
         background = self._background(chat, window, tz)
@@ -145,6 +145,11 @@ class ContextBuilder:
 
         messages, dropped = self._fit_budget(system, header, window, current, bot, tz,
                                              reserved_tokens)
+        budget = settings["context.input_token_budget"] - reserved_tokens
+        limit = max((len(image.description) for image in images), default=0)
+        while limit > 1 and estimate_message_tokens(messages, settings["media.estimated_image_tokens"]) > budget:
+            limit = max(1, limit // 2)
+            messages[-1]["content"] = current({m.id for m in window[dropped:]}, limit)
         kept = window[dropped:]
         return Prompt(
             messages=messages,
@@ -374,7 +379,8 @@ class ContextBuilder:
     def _current_request(self, trigger: StoredMessage, target: StoredMessage | None,
                          kept_ids: set[int], images, bot: BotIdentity, tz: tzinfo,
                          note: str | None = None,
-                         now: datetime | None = None, state: str = "") -> str | list[dict]:
+                         now: datetime | None = None, state: str = "",
+                         description_limit: int | None = None) -> str:
         now = now or self.services.now()
         offset = now.strftime("%z")
         offset = f"UTC{offset[:3]}:{offset[3:]}" if offset else "local time"
@@ -409,10 +415,10 @@ class ContextBuilder:
             text += f"\n\n({note})"
         if not images:
             return text
-        parts: list[dict] = [{"type": "text", "text": text}]
         for image in images:
             label = image.label or f"Image from message {image.row_id}"
-            parts.append({"type": "text", "text": f"[{label}]"})
-            parts.append({"type": "image_url",
-                          "image_url": {"url": f"data:{image.mime_type};base64,{image.base64}"}})
-        return parts
+            detail = image.description
+            if description_limit is not None:
+                detail = _truncate(detail, description_limit)
+            text += f"\n[{label}] {detail}"
+        return text

@@ -221,6 +221,29 @@ def _render_tgs_frame(data: bytes) -> bytes:
         return output.getvalue()
 
 
+async def _convert_media(descriptor: MediaDescriptor, max_bytes: int) -> dict:
+    # Check the declared source size even if we only download a thumbnail.
+    _check_declared_size(descriptor.source, max_bytes)
+    if descriptor.moving:
+        if descriptor.thumbnail is not None:
+            raw_frame = await _download(descriptor.thumbnail, max_bytes)
+        else:
+            source = await _download(descriptor.source, max_bytes)
+            if descriptor.tgs:
+                raw_frame = await asyncio.to_thread(_render_tgs_frame, source)
+            else:
+                raw_frame = await asyncio.to_thread(
+                    _extract_video_frame, source, descriptor.mime_type, descriptor.duration,
+                )
+        data, mime_type, width, height = await asyncio.to_thread(_normalize_frame, raw_frame)
+    else:
+        source = await _download(descriptor.source, max_bytes)
+        data, mime_type, width, height = await asyncio.to_thread(_inspect_or_normalize_image, source)
+
+    return {"kind": descriptor.kind, "mime_type": mime_type, "width": width, "height": height,
+            "base64": base64.b64encode(data).decode("ascii")}
+
+
 async def extract_attachments(
     message,
     max_bytes: int,
@@ -236,41 +259,7 @@ async def extract_attachments(
         return [], None
 
     try:
-        # Enforce the cap against the original media even when a cheap
-        # Telegram thumbnail is available and is all that will be downloaded.
-        _check_declared_size(descriptor.source, max_bytes)
-        if descriptor.moving:
-            if descriptor.thumbnail is not None:
-                raw_frame = await _download(descriptor.thumbnail, max_bytes)
-            else:
-                source = await _download(descriptor.source, max_bytes)
-                if descriptor.tgs:
-                    raw_frame = await asyncio.to_thread(_render_tgs_frame, source)
-                else:
-                    raw_frame = await asyncio.to_thread(
-                        _extract_video_frame,
-                        source,
-                        descriptor.mime_type,
-                        descriptor.duration,
-                    )
-            data, mime_type, width, height = await asyncio.to_thread(
-                _normalize_frame,
-                raw_frame,
-            )
-        else:
-            source = await _download(descriptor.source, max_bytes)
-            data, mime_type, width, height = await asyncio.to_thread(
-                _inspect_or_normalize_image,
-                source,
-            )
-
-        return [{
-            "kind": descriptor.kind,
-            "mime_type": mime_type,
-            "base64": base64.b64encode(data).decode("ascii"),
-            "width": width,
-            "height": height,
-        }], None
+        return [await _convert_media(descriptor, max_bytes)], None
     except MediaTooLarge:
         return [], "[media unavailable: too large]"
     except Exception as exc:
@@ -292,6 +281,7 @@ _STORED_KINDS = {
     "video_note": "video/mp4",
     "document": "",
 }
+_MOVING_KINDS = {"animation", "video", "video_note"}
 
 
 def stored_media_supported(kind: str | None, meta: dict | None) -> bool:
@@ -301,6 +291,16 @@ def stored_media_supported(kind: str | None, meta: dict | None) -> bool:
         mime = (meta or {}).get("mime_type") or ""
         return mime.startswith("image/") or mime.startswith("video/")
     return True
+
+
+@dataclass
+class _StoredFile:
+    bot: object
+    file_id: str
+    file_size: int | None = None
+
+    async def get_file(self):
+        return await self.bot.get_file(self.file_id)
 
 
 async def extract_stored(bot, kind: str, file_id: str, meta: dict | None,
@@ -314,30 +314,19 @@ async def extract_stored(bot, kind: str, file_id: str, meta: dict | None,
         mime = ("application/x-tgsticker" if meta.get("animated")
                 else "video/webm" if meta.get("video") else "image/webp")
     try:
-        declared = meta.get("file_size")
-        if declared and declared > max_bytes:
-            raise MediaTooLarge
-        telegram_file = await bot.get_file(file_id)
-        _check_declared_size(telegram_file, max_bytes)
-        output = BytesIO()
-        await telegram_file.download_to_memory(out=output)
-        data = output.getvalue()
-        if len(data) > max_bytes:
-            raise MediaTooLarge
-        if mime == "application/x-tgsticker":
-            frame = await asyncio.to_thread(_render_tgs_frame, data)
-            converted = await asyncio.to_thread(_normalize_frame, frame)
-        elif mime.startswith("video/") or mime == "image/gif":
-            frame = await asyncio.to_thread(_extract_video_frame, data, mime,
-                                            float(meta.get("duration") or 0))
-            converted = await asyncio.to_thread(_normalize_frame, frame)
-        else:
-            converted = await asyncio.to_thread(_inspect_or_normalize_image, data)
+        thumbnail_id = meta.get("thumbnail_file_id")
+        descriptor = MediaDescriptor(
+            kind, _StoredFile(bot, file_id, meta.get("file_size")), mime,
+            moving=kind in _MOVING_KINDS or mime.startswith("video/") or mime in (
+                "image/gif", "application/x-tgsticker"),
+            thumbnail=_StoredFile(bot, thumbnail_id, meta.get("thumbnail_file_size"))
+            if thumbnail_id else None,
+            duration=_duration_seconds(meta.get("duration")),
+            tgs=mime == "application/x-tgsticker",
+        )
+        return await _convert_media(descriptor, max_bytes), None
     except MediaTooLarge:
         return None, "[media unavailable: too large]"
     except Exception as exc:
         logger.warning("Could not download or convert stored %s (%s)", kind, type(exc).__name__)
         return None, "[media unavailable: download or conversion failed]"
-    data, mime_type, width, height = converted
-    return {"kind": kind, "mime_type": mime_type, "width": width, "height": height,
-            "base64": base64.b64encode(data).decode("ascii")}, None

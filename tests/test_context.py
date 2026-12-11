@@ -242,16 +242,13 @@ def test_imported_and_live_messages_share_the_transcript(services, builder, chat
 
 def test_images_follow_the_current_request(services, builder, chat):
     trigger = add(services, 1, "@naruto_bot what's this?", media_kind="photo")
-    image = ImageInput(row_id=trigger.id, mime_type="image/png", base64="AAAA")
+    image = ImageInput(row_id=trigger.id, description="A cat.")
     prompt = build(builder, services, chat, trigger, images=[image])
-    parts = prompt.messages[2]["content"]
-    assert parts[0]["text"].endswith("[photo] what's this?")
-    assert parts[1] == {"type": "text", "text": f"[Image from message {trigger.id}]"}
-    assert parts[2]["image_url"]["url"] == "data:image/png;base64,AAAA"
+    assert prompt.messages[2]["content"].endswith(
+        f"[photo] what's this?\n[Image from message {trigger.id}] A cat.")
     assert prompt.image_count == 1
     image_tokens = services.settings["media.estimated_image_tokens"]
     assert prompt.estimated_tokens == estimate_message_tokens(prompt.messages, image_tokens)
-    assert prompt.estimated_tokens > image_tokens
 
 
 def test_one_name_per_person_across_import_and_live(services, builder, chat):

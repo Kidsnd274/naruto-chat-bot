@@ -405,10 +405,10 @@ SETTINGS: tuple[Setting, ...] = (
             "text", load_prompt("digest"), max=20000),
     # --------------------------------------------------------------- agent
     Setting("agent.max_model_requests", "agent", "Model requests per run",
-            "Upper limit on model requests for one response, including the final "
+            "Upper limit on model requests for one response, including image descriptions and the final "
             "answer. The last request gets no more tool results. A hand-over to "
             "another mode doesn't count.",
-            "int", 4, min=1, max=20),
+            "int", 5, min=1, max=20),
     Setting("agent.max_tool_calls", "agent", "Tool calls per run",
             "Upper limit on tool calls for one response.",
             "int", 6, min=0, max=50),
@@ -520,9 +520,19 @@ SETTINGS: tuple[Setting, ...] = (
             "int", 200, min=1, max=4096),
     # --------------------------------------------------------------- media
     Setting("media.enabled", "media", "Media enabled",
-            "Look at images when someone asks about one (the current message "
-            "or the message it replies to).",
+            "Open images when someone asks about one. The bot reuses saved descriptions.",
             "bool", True),
+    Setting("media.model_name", "media", "Image model",
+            "Model used to describe images on the endpoint below. Leave both fields empty "
+            "to use the main model, including automatic discovery. With only an image "
+            "endpoint set, use the first model it lists. Set the name explicitly if that "
+            "server offers multiple models and the choice matters.",
+            "str", ""),
+    Setting("media.endpoint_url", "media", "Image endpoint URL",
+            "OpenAI-compatible endpoint for image descriptions. Leave empty to use the "
+            "main endpoint, with the image model above if entered. For a separate "
+            "endpoint that requires a key, set IMAGE_API_KEY in the environment.",
+            "str", ""),
     Setting("media.max_size_mb", "media", "Max media size (MB)",
             "Media larger than this is not downloaded.",
             "int", 20, min=1, max=20),
@@ -530,7 +540,7 @@ SETTINGS: tuple[Setting, ...] = (
             "Used for the input token budget.",
             "int", 2048, min=1, max=100_000),
     Setting("media.description_max_tokens", "media", "Image description length (tokens)",
-            "Output limit when the bot describes an older image on request. Descriptions are "
+            "Output limit when the bot describes an image on request. Descriptions are "
             "kept with the message.",
             "int", 400, min=50, max=4000),
     Setting("media.description_prompt", "media", "Image description prompt",

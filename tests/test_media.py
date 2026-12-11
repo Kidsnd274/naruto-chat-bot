@@ -2,6 +2,11 @@ import base64
 from datetime import timedelta
 from io import BytesIO
 import logging
+from pathlib import Path
+import subprocess
+import sys
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -260,3 +265,79 @@ async def test_corrupt_media_and_errors_never_log_download_details(media_module,
     assert attachments == []
     assert marker == "[media unavailable: conversion failed]"
     assert "SECRET_TOKEN" not in caplog.text
+
+
+@pytest.mark.parametrize("attribute,attributes", [
+    ("animation", {"mime_type": "application/octet-stream"}),
+    ("video", {}),
+    ("video_note", {}),
+    ("sticker", {"is_animated": True}),
+    ("document", {"mime_type": "image/gif"}),
+])
+async def test_stored_moving_media_prefers_thumbnail(media_module, attribute, attributes):
+    from naruto.tg.content import media_of
+
+    thumbnail_bytes = image_bytes(fmt="PNG", size=(2000, 1000))
+    thumbnail = FakeMedia(thumbnail_bytes, file_id="thumbnail-id")
+    source = FakeMedia(b"unused", file_id="source-id", thumbnail=thumbnail, **attributes)
+    message = FakeMessage()
+    setattr(message, attribute, source)
+    ref = media_of(message)
+    bot = SimpleNamespace(get_file=AsyncMock(return_value=FakeTelegramFile(thumbnail_bytes)))
+
+    attachment, marker = await media_module.extract_stored(
+        bot, ref.kind, ref.file_id, ref.meta, 1_000_000)
+
+    assert marker is None
+    bot.get_file.assert_awaited_once_with("thumbnail-id")
+    assert attachment["mime_type"] == "image/jpeg"
+    assert (attachment["width"], attachment["height"]) == (1280, 640)
+
+
+async def test_stored_thumbnail_does_not_bypass_original_size_limit(media_module):
+    bot = SimpleNamespace(get_file=AsyncMock())
+    attachment, marker = await media_module.extract_stored(
+        bot, "video", "video-id", {"file_size": 101, "thumbnail_file_id": "thumb-id"}, 100)
+
+    assert attachment is None and marker == "[media unavailable: too large]"
+    bot.get_file.assert_not_awaited()
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_video_conversion_removes_scratch_files(media_module, monkeypatch, fail):
+    frame = image_bytes(fmt="PNG")
+    scratch = []
+
+    def convert(command, **kwargs):
+        source = Path(command[command.index("-i") + 1])
+        assert source.read_bytes() == b"private video"
+        scratch.append(source.parent)
+        output = Path(command[-1])
+        output.write_bytes(frame)
+        if fail:
+            raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(media_module.subprocess, "run", convert)
+    if fail:
+        with pytest.raises(subprocess.CalledProcessError):
+            media_module._extract_video_frame(b"private video", "video/mp4", 10)
+    else:
+        assert media_module._extract_video_frame(b"private video", "video/mp4", 10) == frame
+    assert scratch and not scratch[0].exists()
+
+
+def test_tgs_conversion_removes_scratch_file(media_module, monkeypatch):
+    scratch = []
+
+    def load(source):
+        path = Path(source)
+        assert path.read_bytes() == b"private sticker"
+        scratch.append(path.parent)
+        return SimpleNamespace(lottie_animation_get_totalframe=lambda: 2,
+                               render_pillow_frame=lambda **kwargs: PIL.new("RGB", (8, 4)))
+
+    monkeypatch.setitem(sys.modules, "rlottie_python",
+                        SimpleNamespace(LottieAnimation=SimpleNamespace(from_tgs=load)))
+    frame = media_module._render_tgs_frame(b"private sticker")
+    assert frame.startswith(b"\x89PNG")
+    assert scratch and not scratch[0].exists()

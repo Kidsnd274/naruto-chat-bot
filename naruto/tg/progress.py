@@ -17,12 +17,18 @@ there. While it is pending, the same message shows the time since the
 lookup started, every few seconds, measured locally (no extra requests to
 the researcher). A slow edit makes the timer skip ticks rather than queue
 them.
+
+Image inspection uses the same immediate acknowledgement and placeholder,
+with a single line and no timer.
 """
 
 import asyncio
 import contextlib
 import logging
 import math
+import re
+
+import emoji
 
 from telegram import Message, MessageEntity
 from telegram.error import TelegramError
@@ -57,6 +63,24 @@ LOOKUP_DEFAULTS = {
     "105": "⏳ Still here. I think the hourglass and I are friends now.",
 }
 LONG_LOOKUP_TEXT = "🔎 Still waiting for the research to come back."
+IMAGE_TEXT = "🔎 Checking the photo…"
+_IMAGE_LOOKING = re.compile(
+    r"\b(?:check(?:ing)?|inspect(?:ing)?|examin(?:e|ing)|study(?:ing)?|view(?:ing)?|"
+    r"open(?:ing)?|look(?:ing)? (?:at|closely|closer)|\ba (?:closer |quick )?look|"
+    r"zoom(?:ing)? in|scan(?:ning)?|sizing up|see (?:what|the)|once-over|"
+    r"peer(?:ing)? (?:at|into)|squint(?:ing)? at)\b", re.I)
+
+
+def image_text(phrase: str) -> str:
+    """An inspection phrase is a short plain-text line with our own prefix."""
+    if not isinstance(phrase, str) or re.search(r"[^\S ]", phrase):
+        return IMAGE_TEXT
+    phrase = phrase.strip()
+    if (len(phrase) > 120 or len(phrase.split()) > 15 or not _IMAGE_LOOKING.search(phrase)
+            or emoji.emoji_count(phrase)
+            or re.search(r"[.!?…。！？;@`*<>_\x00-\x1f\x7f]", phrase.rstrip(".!?…。！？"))):
+        return IMAGE_TEXT
+    return f"🔎 {phrase}"
 
 
 def lookup_text(elapsed: float, lines: dict[str, str] | None = None) -> str:
@@ -98,9 +122,12 @@ class Progress:
         self._shown_at = 0.0  # clock time it was posted or last edited
         self._lookup_lines: dict[str, str] = {}
         self._lookup_at: float | None = None  # clock time a pending lookup started
+        self._image_active = False
+        self._image_ack: str | None = None  # an image line still to be sent or edited
         self._stopped = False
         self._editing = False
         self._edits: asyncio.Task | None = None
+        self._stop_task: asyncio.Task | None = None
         self.skill_changed(skill)
         self._sending = False
         self._task = (asyncio.create_task(self._post_later(after_seconds))
@@ -144,8 +171,28 @@ class Progress:
         self._lookup_lines = lines
         self._lookup_at = self.clock.time()
         self._stage = None  # what came before the lookup is over
+        self._acknowledge(lookup_text(0, lines), kind="lookup")
+
+    def image_started(self, phrase: str) -> None:
+        """Acknowledge an inspection without waiting for Telegram."""
+        if self._stopped:
+            return
+        self._image_active = True
+        self._image_ack = image_text(phrase)
+        self._stage = None
+        self._acknowledge(self._image_ack, kind="image")
+
+    async def image_finished(self) -> None:
+        """End the inspection. An acknowledgement already queued can finish."""
+        self._image_active = False
+        self._drive_edits()
+
+    def _acknowledge(self, text: str, *, kind: str) -> None:
         if self.message is not None:
             self._shown_at = -math.inf  # the acknowledgement doesn't wait for the throttle
+            if self._edits is not None and not self._editing:
+                self._edits.cancel()  # wake an edit that may be sleeping on the throttle
+                self._edits = None
             self._drive_edits()
             return
         if self._sending:
@@ -154,7 +201,7 @@ class Progress:
         if task is not None:
             task.cancel()  # no other placeholder: this is the one
         self._sending = True  # stop() waits for it, even if the run ends first
-        self._task = asyncio.create_task(self._post(lookup_text(0, lines), lookup=True))
+        self._task = asyncio.create_task(self._post(text, kind=kind))
 
     async def lookup_finished(self) -> None:
         """The lookup is over: the timer stops. An edit being sent is
@@ -166,34 +213,45 @@ class Progress:
                 edits.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await edits
+            if self._edits is edits:  # cancellation before the edit task started
+                self._edits = None
         self._drive_edits()  # a stage reached meanwhile
 
     def _wanted(self) -> str | None:
         """What the placeholder should say now (None: leave it)."""
+        if self._image_ack is not None or self._image_active:
+            return self._image_ack
         if self._lookup_at is not None:
             return lookup_text(self.clock.time() - self._lookup_at, self._lookup_lines)
         return STAGES.get(self._stage) if self._stage else None
 
     def _drive_edits(self) -> None:
-        if (not self._stopped and self.message is not None and self._edits is None
-                and (self._lookup_at is not None or self._wanted() not in (None, self._shown))):
+        if self.message is None or self._edits is not None:
+            return
+        if self._image_ack is not None or (not self._stopped and
+                (self._lookup_at is not None or self._wanted() not in (None, self._shown))):
             self._edits = asyncio.create_task(self._edit_loop())
 
     async def _edit_loop(self) -> None:
         """Bring the placeholder to what it should say, at most one edit
         every STAGE_EDIT_SECONDS; during a lookup, keep the timer going."""
         try:
-            while not self._stopped and self.message is not None:
+            while self.message is not None and (not self._stopped or self._image_ack is not None):
                 text = self._wanted()
+                immediate = self._image_ack is not None
+                if immediate:
+                    self._image_ack = None  # one attempt per image acknowledgement
+                    if text == self._shown:
+                        continue
                 now = self.clock.time()
                 if text is None or text == self._shown:
-                    if self._lookup_at is None:
+                    if self._lookup_at is None or self._image_active or self._stopped:
                         return
                     elapsed = now - self._lookup_at
                     await self.clock.sleep(LOOKUP_TICK_SECONDS - elapsed % LOOKUP_TICK_SECONDS)
                     continue
                 wait = self._shown_at + STAGE_EDIT_SECONDS - now
-                if wait > 0:
+                if wait > 0 and not immediate:
                     await self.clock.sleep(wait)
                     continue  # the stage or the timer may have moved on meanwhile
                 options = {}
@@ -213,28 +271,35 @@ class Progress:
                 # Even when refused: the next edit waits, and a missed tick is skipped.
                 self._shown, self._shown_at = text, now
         finally:
-            self._edits = None
+            if self._edits is asyncio.current_task():
+                self._edits = None
 
     async def _post_later(self, after_seconds: float) -> None:
         await self.clock.sleep(after_seconds)
         await self._slow.wait()  # a hand-over may still come
-        await self._post(PLACEHOLDERS[self.skill])
+        if not self._stopped:
+            await self._post(PLACEHOLDERS[self.skill])
 
-    async def _post(self, text: str, *, lookup: bool = False) -> None:
+    async def _post(self, text: str, *, kind: str | None = None) -> None:
         self._sending = True
+        if kind == "image" and text == self._image_ack:
+            self._image_ack = None
         started = self.clock.time()
         try:
             sent = await send_text(self.telegram, self.chat_id, text, reply_to=self.reply_to,
-                                   thread_id=self.thread_id, silent=True, plain=lookup)
+                                   thread_id=self.thread_id, silent=True, plain=kind is not None)
             self.message = sent[0] if sent else None
             self._shown = text
             # A lookup that started while this was sent is acknowledged at once.
-            self._shown_at = (-math.inf if self._lookup_at is not None and not lookup
+            self._shown_at = (-math.inf if self._lookup_at is not None and kind != "lookup"
                               else started)
         except TelegramError as exc:
             logger.info("Couldn't post the progress message: %s", exc)
         finally:
             self._sending = False
+        if self.message is None and kind != "image" and self._image_ack is not None:
+            # A failed placeholder never got to show the queued image acknowledgement.
+            await self._post(self._image_ack, kind="image")
         self._drive_edits()  # a stage or lookup reached before it was posted
 
     async def stop(self) -> None:
@@ -242,6 +307,11 @@ class Progress:
         being sent right now is waited for, so it can be dealt with rather
         than left behind."""
         self._stopped = True
+        if self._stop_task is None:
+            self._stop_task = asyncio.create_task(self._drain())
+        await asyncio.shield(self._stop_task)
+
+    async def _drain(self) -> None:
         task, self._task = self._task, None
         if task is not None:
             if not self._sending:
@@ -250,7 +320,7 @@ class Progress:
                 await task
         edits = self._edits
         if edits is not None:
-            if not self._editing:
+            if not self._editing and self._image_ack is None:
                 edits.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await edits

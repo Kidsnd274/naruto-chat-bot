@@ -9,12 +9,10 @@ from telegram import Poll, PollAnswer, PollOption
 
 import fakes
 from fakes import ALICE, BOB, GROUP_ID, FakeBot, ScriptedLLM, context, message, tool_call, update
-from naruto.agent.context import ImageInput
 from naruto.agent.runner import (
     BUSY_TEXT,
     DEADLINE_TEXT,
     FAILURE_TEXT,
-    IMAGES_REFUSED_NOTE,
     LAST_CALL_NOTE,
     STUCK_TEXT,
     AgentRunner,
@@ -475,7 +473,7 @@ async def test_reference_exposes_only_complete_history_headers(services, bot, ch
         services.settings.set(key, 1, actor="test")
     services.settings.set("context.max_message_chars", 5000, actor="test")
     services.settings.set("agent.tool_result_chars", 9000 if fitted else 220, actor="test")
-    services.settings.set("context.input_token_budget", 4600, actor="test")
+    services.settings.set("context.input_token_budget", 4750, actor="test")
     echo = store(services, 30, "Never in a tool result header")
     body = store(services, 31, "Also invisible")
     note = store(services, 32, "Also invisible")
@@ -1197,29 +1195,10 @@ async def test_no_reply_marker_is_never_posted(services, wired, bot, chat):
 
 # ------------------------------------------------ servers without vision
 
-async def test_refused_images_are_dropped_and_asked_again(services, wired, bot, chat):
-    services.llm = ScriptedLLM(
-        LLMError("BadRequestError: this server does not accept images: the engine was "
-                 "started without a vision tower"),
-        "I can't see images right now, sorry!")
-    request = RunRequest(chat=chat, trigger=store(services, 6, "@naruto_bot what's this?"),
-                         bot=services.status.bot,
-                         images=[ImageInput(row_id=1, mime_type="image/png", base64="AAAA")])
-    outcome = await AgentRunner(services, bot).run(request)
-
-    assert outcome.text == "I can't see images right now, sorry!"
-    first, second = services.llm.calls
-    assert isinstance(first["messages"][-1]["content"], list)
-    assert second["messages"][-1]["content"].endswith(IMAGES_REFUSED_NOTE)
-    run = services.runs.recent()[0][0]
-    assert run.status == "ok" and run.steps[0]["purpose"].startswith("refused the images")
-
-
 async def test_other_model_errors_are_not_retried(services, wired, bot, chat):
     services.llm = ScriptedLLM(LLMError("APIConnectionError"), "never")
-    request = RunRequest(chat=chat, trigger=store(services, 6, "@naruto_bot what's this?"),
-                         bot=services.status.bot,
-                         images=[ImageInput(row_id=1, mime_type="image/png", base64="AAAA")])
+    request = RunRequest(chat=chat, trigger=store(services, 6, "@naruto_bot hi"),
+                         bot=services.status.bot)
     outcome = await AgentRunner(services, bot).run(request)
     assert outcome.text == FAILURE_TEXT and len(services.llm.calls) == 1
 
